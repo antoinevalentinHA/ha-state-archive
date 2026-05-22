@@ -26,10 +26,10 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
-ANCHOR_RE = re.compile(r"(^|_)v(\d+)(?:\.(\d+))?(_|$)")
+ANCHOR_RE = re.compile(r"(^|_)v(\d+)(?:\.(\d+))?(?:\.(\d+))?(?=_|$)")
 CAPTURE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})_")
 
 MAX_LINES_PER_FILE = 500
@@ -55,13 +55,14 @@ class Anchor:
     tag: str
     major: int
     minor: int
+    patch: int
     dirname: str
     path: Path
     captured_at: datetime | None
 
     @property
-    def sort_key(self) -> tuple[int, int]:
-        return (self.major, self.minor)
+    def sort_key(self) -> tuple[int, int, int]:
+        return (self.major, self.minor, self.patch)
 
 
 @dataclass(frozen=True)
@@ -154,12 +155,20 @@ def parse_anchor(path: Path) -> Anchor | None:
 
     major = int(match.group(2))
     minor = int(match.group(3) or 0)
-    tag = f"v{major}" if minor == 0 else f"v{major}.{minor}"
+    patch = int(match.group(4) or 0)
+
+    if patch:
+        tag = f"v{major}.{minor}.{patch}"
+    elif minor:
+        tag = f"v{major}.{minor}"
+    else:
+        tag = f"v{major}"
 
     return Anchor(
         tag=tag,
         major=major,
         minor=minor,
+        patch=patch,
         dirname=path.name,
         path=path,
         captured_at=parse_capture_datetime(path.name),
@@ -173,7 +182,10 @@ def scan_anchors(versions_dir: Path) -> tuple[list[Anchor], dict[str, list[Ancho
     if not versions_dir.is_dir():
         raise NotADirectoryError(f"versions path is not a directory: {versions_dir}")
 
-    by_tag: dict[str, list[Anchor]] = {}
+    # Index by (major, minor, patch) triplet — contractual invariant.
+    # Two different spellings (e.g. "v15" and "v15.0") parse to the same
+    # triplet and are therefore duplicates, independently of textual tag.
+    by_triplet: dict[tuple[int, int, int], list[Anchor]] = {}
 
     for p in versions_dir.iterdir():
         if not p.is_dir():
@@ -187,10 +199,14 @@ def scan_anchors(versions_dir: Path) -> tuple[list[Anchor], dict[str, list[Ancho
         if anchor is None:
             continue
 
-        by_tag.setdefault(anchor.tag, []).append(anchor)
+        by_triplet.setdefault(anchor.sort_key, []).append(anchor)
 
-    duplicates = {tag: items for tag, items in by_tag.items() if len(items) > 1}
-    anchors = [items[0] for tag, items in by_tag.items() if tag not in duplicates]
+    # The readable tag is deterministic for a given triplet (minimal cascade),
+    # so re-keying the public output by tag is safe.
+    duplicates: dict[str, list[Anchor]] = {
+        items[0].tag: items for items in by_triplet.values() if len(items) > 1
+    }
+    anchors = [items[0] for items in by_triplet.values() if len(items) == 1]
     anchors.sort(key=lambda a: a.sort_key)
 
     return anchors, duplicates
@@ -789,13 +805,13 @@ def recompute_is_consecutive(data: dict, anchors: list[Anchor]) -> None:
         item["is_consecutive"] = (item.get("from"), item.get("to")) in pairs
 
 
-def version_key(tag: str) -> tuple[int, int]:
-    match = re.match(r"^v(\d+)(?:\.(\d+))?$", tag)
+def version_key(tag: str) -> tuple[int, int, int]:
+    match = re.match(r"^v(\d+)(?:\.(\d+))?(?:\.(\d+))?$", tag)
 
     if not match:
-        return (-1, -1)
+        return (-1, -1, -1)
 
-    return int(match.group(1)), int(match.group(2) or 0)
+    return int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0)
 
 
 def write_index(releases_dir: Path, data: dict) -> None:

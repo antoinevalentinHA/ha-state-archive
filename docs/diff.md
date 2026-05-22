@@ -73,10 +73,15 @@ Release anchors are detected from version directory names containing semantic ta
 ```text
 v1
 v1.1
+v1.1.2
 v2
 ```
 
-Ambiguous anchors are rejected.
+Each anchor is parsed into a `(major, minor, patch)` triplet. Missing components default to `0`, so `v15`, `v15.0` and `v15.0.0` all parse to `(15, 0, 0)` and are considered equivalent.
+
+Anchors are sorted by triplet. The readable tag is rendered in minimal form: `v15` for `(15, 0, 0)`, `v15.5` for `(15, 5, 0)`, `v15.5.1` for `(15, 5, 1)`.
+
+Duplicates are detected by triplet, not by textual tag. Two directories parsing to the same triplet — regardless of spelling — are treated as ambiguous and rejected from the anchor graph.
 
 Descending comparisons are forbidden.
 
