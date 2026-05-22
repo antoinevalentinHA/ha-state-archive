@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [0.9.0] — 2026-05-22
+
+Release diff anchor model release.
+
+Extends release anchor detection to support semantic patch versions.
+Aligns the diff engine, documentation and contract tests around canonical `(major, minor, patch)` ordering.
+
+### Changed
+
+- `diff/release_diff.py`: release anchors now support `vN.M.P` in addition to `vN` and `vN.M`.
+- `diff/release_diff.py`: canonical ordering now uses `(major, minor, patch)` with missing components normalized to `0`.
+- `diff/release_diff.py`: duplicate anchor detection now operates on the normalized triplet rather than textual spelling.
+- `docs/diff.md`: release anchor documentation updated to describe patch versions, triplet normalization and duplicate handling.
+- `tests/test_release_diff_contract.py`: contract tests extended for patch anchors, equivalent triplet collisions, suffix absorption and index sorting.
+
+### Fixed
+
+- `diff/release_diff.py`: patch release anchors such as `v15.5.1` are no longer silently parsed as their `(major, minor)` prefix and conflated with the corresponding minor anchor.
+- `diff/release_diff.py`: `version_key()` now correctly handles patch tags such as `v15.5.1` instead of falling back to the sentinel, preventing such couples from being mis-sorted in release indexes.
+
+---
+
 ## [0.8.0] — 2026-05-15
 
 Code quality release.

@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "0.9.0"
 
 
 ANCHOR_RE = re.compile(r"(^|_)v(\d+)(?:\.(\d+))?(?:\.(\d+))?(?=_|$)")
