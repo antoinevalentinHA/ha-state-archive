@@ -2,10 +2,9 @@
 """
 extract.py -- Home Assistant backup ingestion for ha-state-archive.
 
-Detects Home Assistant encrypted backups stored on an external infrastructure
-(e.g. a NAS), extracts the relevant configuration and state files using
-hassio-tar, and produces immutable versioned directories ready for audit
-and diff processing.
+Reads Home Assistant backups stored on an external infrastructure (e.g. a
+NAS), decrypts them when needed, and produces immutable versioned directories
+ready for audit and diff processing.
 
 Design goals:
 - backup source directory is never modified;
@@ -13,70 +12,66 @@ Design goals:
 - temporary extraction directories are always cleaned up;
 - partial extractions due to older backup structures are tolerated;
 - state file prevents redundant reprocessing;
-- extraction is atomic: target directory is only committed on success.
-
-Prerequisites:
-- HASSIO_PASSWORD must be set in the environment;
-- hassio-tar binary must be present and executable at the path
-  configured via --hassio-tar or HSA_HASSIO_TAR.
+- extraction is atomic: target directory is only committed on success, after
+  the whole backup stream has been read and verified;
+- an existing version is never deleted: `--force` moves it to quarantine;
+- every version gets an integrity manifest, stored outside the version.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
+import tarfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+
+from ha_state_archive.common.files import (
+    atomic_write_text,
+    index_tree,
+    load_manifest,
+    move_to_quarantine,
+    sha256_file,
+    write_manifest,
+)
+from ha_state_archive.common.redaction import count_inline_credentials
+from ha_state_archive.ingestion.backup_reader import (
+    normalize_member_name,
+    open_config_tar,
+    read_backup_json,
+    safe_parts,
+)
+from ha_state_archive.ingestion.scope import (
+    NUMBERED,
+    PROFILES,
+    STANDARD,
+    Scope,
+    ScopeError,
+    load_scope,
+)
+
+# Extraction is rejected if this file is absent from the backup.
+_REQUIRED_FILE = "configuration.yaml"
+_DATA_PREFIX = "data/"
+_SAMPLE_SIZE = 20
+
+EXIT_OK = 0
+EXIT_FATAL = 1
+EXIT_BACKUP_FAILED = 3
+EXIT_BUSY = 75
 
 
-# ---------------------------------------------------------------------------
-# Patrimoine paths
-# ---------------------------------------------------------------------------
-
-# Paths extracted from each backup.
-# Absent paths are tolerated: older backup structures may not include all of them.
-_PATRIMOINE_PATHS = [
-    "data/configuration.yaml",
-    "data/recorder.yaml",
-    "data/utility_meter.yaml",
-    # Minimal registry required by the audit engine.
-    # Only core.entity_registry is extracted.
-    # Other .storage files are excluded as they may contain
-    # credentials, tokens or authentication data.
-    # The diff engine explicitly excludes .storage from its scope
-    # (see release_diff.py EXCLUDE_PATTERNS).
-    "data/.storage/core.entity_registry",
-    "data/00_documentation",
-    "data/01_customize",
-    "data/02_groups",
-    "data/03_input_numbers",
-    "data/04_input_texts",
-    "data/05_input_booleans",
-    "data/06_input_selects",
-    "data/07_input_datetimes",
-    "data/08_timers",
-    "data/09_counters",
-    "data/10_scripts",
-    "data/11_automations",
-    "data/12_template_sensors",
-    "data/13_sensor_platforms",
-    "data/14_mqtt_sensors",
-    "data/15_mqtt_binary_sensors",
-    "data/16_template_alarm_panels",
-    "data/17_zones",
-    "data/18_lovelace",
-    "data/19_button_card_templates",
-]
-
-# Extraction is rejected if this path is absent from the backup.
-_REQUIRED_PATH = "data/configuration.yaml"
+class BusyError(RuntimeError):
+    """Another extraction holds the lock. Nothing failed: try again later."""
 
 
 # ---------------------------------------------------------------------------
@@ -89,13 +84,19 @@ class ExtractionResult:
         *,
         status: str,
         target: Path,
-        extracted_paths: List[str],
-        missing_paths: List[str],
+        extracted_paths: list[str],
+        missing_paths: list[str],
+        files: dict[str, dict],
+        out_of_scope: list[str],
+        skipped: list[str],
     ) -> None:
         self.status = status
         self.target = target
         self.extracted_paths = extracted_paths
         self.missing_paths = missing_paths
+        self.files = files
+        self.out_of_scope = out_of_scope
+        self.skipped = skipped
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +117,7 @@ def _fail(message: str, code: int = 1) -> None:
 # State file
 # ---------------------------------------------------------------------------
 
-def _load_state(state_path: Path) -> Dict[str, Dict]:
+def _load_state(state_path: Path) -> dict[str, dict]:
     if not state_path.exists():
         return {}
     try:
@@ -125,27 +126,27 @@ def _load_state(state_path: Path) -> Dict[str, Dict]:
         raise RuntimeError(f"State file is not valid JSON: {state_path}: {exc}") from exc
 
 
-def _save_state(state_path: Path, state: Dict[str, Dict]) -> None:
+def _save_state(state_path: Path, state: dict[str, dict]) -> None:
+    atomic_write_text(state_path, json.dumps(state, indent=2, sort_keys=True))
+
+
+@contextmanager
+def _exclusive_run(state_path: Path):
+    """Two concurrent runs would share staging directories and state."""
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(state_path)
+    with state_path.with_name(state_path.name + ".lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EWOULDBLOCK, errno.EACCES):
+                raise
+            raise BusyError("another extraction is already running") from exc
+        yield
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
 
 def _sanitize_label(value: str) -> str:
     value = value.strip().replace(" ", "_")
@@ -154,7 +155,7 @@ def _sanitize_label(value: str) -> str:
     return value.strip("_") or "backup"
 
 
-def _parse_date_from_filename(name: str) -> Optional[dt.datetime]:
+def _parse_date_from_filename(name: str) -> dt.datetime | None:
     m = re.search(r"(?P<date>\d{4}-\d{2}-\d{2})_(?P<h>\d{2})\.(?P<m>\d{2})", name)
     if not m:
         return None
@@ -164,7 +165,7 @@ def _parse_date_from_filename(name: str) -> Optional[dt.datetime]:
     )
 
 
-def _parse_date_arg(value: Optional[str]) -> Optional[dt.datetime]:
+def _parse_date_arg(value: str | None) -> dt.datetime | None:
     if not value:
         return None
     for fmt in ("%Y-%m-%d", "%Y-%m-%d_%H-%M", "%Y-%m-%d %H:%M"):
@@ -177,17 +178,35 @@ def _parse_date_arg(value: Optional[str]) -> Optional[dt.datetime]:
     )
 
 
-def _read_meta(backup: Path) -> Dict:
+def _read_meta(backup: Path) -> dict:
+    """Backup metadata: the optional `<stem>_meta.json` sidecar takes
+    precedence over the `backup.json` embedded in every backup."""
     meta_path = backup.with_name(backup.stem + "_meta.json")
-    if not meta_path.exists():
-        return {}
-    try:
-        return json.loads(meta_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid meta JSON: {meta_path}: {exc}") from exc
+    if meta_path.exists():
+        try:
+            sidecar = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"Invalid meta JSON: {meta_path}: {exc}") from exc
+        if not isinstance(sidecar, dict):
+            raise RuntimeError(f"Invalid meta JSON: {meta_path}: not an object")
+        return sidecar
+
+    embedded = read_backup_json(backup)
+    extra = embedded.get("extra")
+    core = embedded.get("homeassistant")
+    meta = {
+        "backup_id": embedded.get("slug"),
+        "name": embedded.get("name"),
+        # The request date and the file name carry the local time of the
+        # installation; `date` is usually UTC and only serves as last resort.
+        "date": (extra.get("supervisor.backup_request_date") if isinstance(extra, dict) else None)
+        or (None if _parse_date_from_filename(backup.name) else embedded.get("date")),
+        "homeassistant_version": core.get("version") if isinstance(core, dict) else core,
+    }
+    return {key: value for key, value in meta.items() if value}
 
 
-def _backup_datetime(backup: Path, meta: Dict) -> dt.datetime:
+def _backup_datetime(backup: Path, meta: dict) -> dt.datetime:
     date_raw = meta.get("date")
     if isinstance(date_raw, str):
         try:
@@ -202,7 +221,7 @@ def _backup_datetime(backup: Path, meta: Dict) -> dt.datetime:
     return dt.datetime.fromtimestamp(backup.stat().st_mtime)
 
 
-def _version_dir_name(backup: Path, meta: Dict) -> str:
+def _version_dir_name(backup: Path, meta: dict) -> str:
     backup_id = str(meta.get("backup_id") or "")
     display_name = str(meta.get("name") or backup.stem)
 
@@ -226,10 +245,10 @@ def _version_dir_name(backup: Path, meta: Dict) -> str:
 def _list_backups(
     backup_dir: Path,
     *,
-    since_date: Optional[dt.datetime],
-    limit: Optional[int],
-) -> List[Tuple[Path, Dict]]:
-    items: List[Tuple[Path, Dict, dt.datetime]] = []
+    since_date: dt.datetime | None,
+    limit: int | None,
+) -> list[tuple[Path, dict]]:
+    items: list[tuple[Path, dict, dt.datetime]] = []
 
     for backup in backup_dir.glob("*.tar"):
         meta = _read_meta(backup)
@@ -252,9 +271,12 @@ def _list_backups(
 # Prerequisites
 # ---------------------------------------------------------------------------
 
-def _check_prerequisites(backup_dir: Path, hassio_tar: Path) -> None:
+def _check_prerequisites(backup_dir: Path, hassio_tar: Path | None) -> None:
     if not backup_dir.exists() or not backup_dir.is_dir():
         _fail(f"Backup directory not found: {backup_dir}")
+
+    if hassio_tar is None:
+        return  # native backend: requirements depend on each backup
 
     if not hassio_tar.exists():
         _fail(f"hassio-tar binary not found: {hassio_tar}")
@@ -270,119 +292,234 @@ def _check_prerequisites(backup_dir: Path, hassio_tar: Path) -> None:
         )
 
 
+def _load_password_file() -> None:
+    """Support container secrets: HASSIO_PASSWORD_FILE names a file."""
+    path = os.environ.get("HASSIO_PASSWORD_FILE")
+    if not path or os.environ.get("HASSIO_PASSWORD"):
+        return
+    try:
+        password = Path(path).read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"HASSIO_PASSWORD_FILE cannot be read: {type(exc).__name__}")
+    if password:
+        os.environ["HASSIO_PASSWORD"] = password
+
+
+def _unstable_backups(backups: list[Path], delay: int) -> set[Path]:
+    """Backups whose size or modification time changes during `delay`."""
+
+    def snapshot() -> dict[Path, tuple[int, int] | None]:
+        out: dict[Path, tuple[int, int] | None] = {}
+        for backup in backups:
+            try:
+                stat = backup.stat()
+                out[backup] = (stat.st_size, stat.st_mtime_ns)
+            except FileNotFoundError:
+                out[backup] = None
+        return out
+
+    if delay <= 0 or not backups:
+        return set()
+    before = snapshot()
+    time.sleep(delay)
+    after = snapshot()
+    return {b for b in backups if before[b] != after[b] or after[b] is None}
+
+
 # ---------------------------------------------------------------------------
-# Archive inspection and extraction
+# Archive extraction
 # ---------------------------------------------------------------------------
 
-def _list_inner_paths(backup: Path, hassio_tar: Path) -> List[str]:
-    cmd = (
-        f'tar -xOf "{backup}" homeassistant.tar.gz'
-        f' | "{hassio_tar}"'
-        f' | tar -tz'
-    )
-    result = subprocess.run(
-        ["/bin/sh", "-c", cmd],
-        env=os.environ.copy(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Failed to list encrypted archive: {backup}\n"
-            f"STDERR:\n{result.stderr}"
+def _write_member(inner: tarfile.TarFile, member: tarfile.TarInfo, path: Path) -> dict:
+    source = inner.extractfile(member)
+    assert source is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("wb") as handle:
+        while chunk := source.read(1024 * 1024):
+            handle.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+    # Never group/other writable, always readable by the owner.
+    path.chmod((member.mode & 0o755) | 0o600)
+    os.utime(path, (member.mtime, member.mtime))
+    return {"sha256": digest.hexdigest(), "size": size}
+
+
+def _extract_to_staging(
+    backup: Path, staging: Path, hassio_tar: Path | None, scope: Scope
+) -> tuple[dict[str, dict], list[str], list[str]]:
+    """Fill `staging`. Returns (files, out-of-scope YAML files, skipped links)."""
+    files: dict[str, dict] = {}
+    out_of_scope: list[str] = []
+    skipped: list[str] = []
+
+    with open_config_tar(backup, hassio_tar) as inner:
+        for member in inner:
+            name = normalize_member_name(member.name)
+            if not name.startswith(_DATA_PREFIX):
+                continue
+            relative = name[len(_DATA_PREFIX):]
+            if not relative:
+                continue
+            selected = (
+                scope.keeps_directory(relative) if member.isdir() else scope.selects(relative)
+            )
+            if not selected:
+                if (
+                    member.isreg()
+                    and scope is not STANDARD
+                    and relative != ".HA_VERSION"
+                    and STANDARD.selects(relative)
+                ):
+                    out_of_scope.append(relative)
+                continue
+            parts = safe_parts(relative)
+            if parts is None:
+                raise RuntimeError(f"Extraction refused: unsafe path in backup: {member.name!r}")
+            path = staging.joinpath(*parts)
+            if member.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+            elif member.isreg():
+                files["/".join(parts)] = _write_member(inner, member, path)
+            else:
+                # Links and devices could point outside the version.
+                skipped.append(relative)
+    return files, out_of_scope, skipped
+
+
+def _top_level_paths(files: dict[str, dict], scope: Scope) -> tuple[list[str], list[str]]:
+    """State file view: extracted paths, and expected paths that are absent."""
+    if scope.expected:
+        present = [
+            path for path in scope.expected
+            if path in files or any(name.startswith(path + "/") for name in files)
+        ]
+        missing = [path for path in scope.expected if path not in present]
+    else:
+        present = sorted({name.split("/", 1)[0] for name in files})
+        missing = []
+    return [_DATA_PREFIX + p for p in present], [_DATA_PREFIX + p for p in missing]
+
+
+def _report_inline_credentials(staging: Path, files: dict[str, dict]) -> None:
+    """Archives are faithful copies: say so when they hold clear-text secrets."""
+    hits = {}
+    for name in files:
+        if name.endswith((".yaml", ".yml")):
+            text = (staging / name).read_text(encoding="utf-8", errors="replace")
+            if count := count_inline_credentials(text):
+                hits[name] = count
+    if hits:
+        sample = ", ".join(sorted(hits)[:5])
+        _log(
+            f"WARNING: {sum(hits.values())} credential-like value(s) stored in clear text "
+            f"in {len(hits)} archived file(s) (move them to secrets.yaml): {sample}"
         )
-    return [line.strip().lstrip("./") for line in result.stdout.splitlines() if line.strip()]
-
-
-def _resolve_present_paths(
-    available: List[str],
-) -> Tuple[List[str], List[str]]:
-    available_set = set(available)
-    present: List[str] = []
-    missing: List[str] = []
-
-    for wanted in _PATRIMOINE_PATHS:
-        normalized = wanted.strip().lstrip("./")
-        dir_prefix = normalized.rstrip("/") + "/"
-
-        if normalized in available_set or any(p.startswith(dir_prefix) for p in available_set):
-            present.append(normalized)
-        else:
-            missing.append(normalized)
-
-    return present, missing
 
 
 def _extract_backup(
     backup: Path,
+    backup_sha: str,
     target: Path,
     temp_dir: Path,
-    hassio_tar: Path,
+    hassio_tar: Path | None,
     *,
     force: bool,
+    scope: Scope = NUMBERED,
+    manifests_dir: Path,
+    quarantine_dir: Path,
 ) -> ExtractionResult:
-    if target.exists():
-        if not force:
+    if os.path.lexists(target) and not force:
+        # A run interrupted between the commit and the state update leaves a
+        # complete version behind. Its manifest proves it, or nothing does.
+        manifest = load_manifest(manifests_dir, target.name)
+        if (
+            manifest is None
+            or manifest.get("backup_sha256") != backup_sha
+            or manifest["files"] != index_tree(target)
+        ):
             raise RuntimeError(f"Version already extracted: {target}")
-        shutil.rmtree(target)
-
-    _log(f"Listing archive contents: {backup.name}")
-    available = _list_inner_paths(backup, hassio_tar)
-    present, missing = _resolve_present_paths(available)
-
-    if not present:
-        raise RuntimeError("No extractable paths found in archive.")
-
-    if _REQUIRED_PATH not in present:
-        raise RuntimeError(f"Extraction refused: {_REQUIRED_PATH} is absent.")
-
-    tmp = temp_dir / f".extract_{target.name}"
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(parents=True)
-
-    _log(f"Extracting: {backup.name} -> {tmp.name}")
-    if missing:
-        _log(f"Tolerated absent paths: {len(missing)}")
-
-    cmd = (
-        f'tar -xOf "{backup}" homeassistant.tar.gz'
-        f' | "{hassio_tar}"'
-        f' | tar -xz -C "{tmp}" --strip-components=1'
-        + " " + " ".join(f'"{p}"' for p in present)
-    )
-
-    result = subprocess.run(
-        ["/bin/sh", "-c", cmd],
-        env=os.environ.copy(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-    if result.returncode != 0:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise RuntimeError(
-            f"Extraction failed: {backup}\n"
-            f"STDERR:\n{result.stderr}"
+        _log(f"Adopting verified version from an interrupted run: {target.name}")
+        present, missing = _top_level_paths(manifest["files"], scope)
+        return ExtractionResult(
+            status="partial" if missing else "ok",
+            target=target,
+            extracted_paths=present,
+            missing_paths=missing,
+            files=manifest["files"],
+            out_of_scope=[],
+            skipped=[],
         )
 
-    if not (tmp / "configuration.yaml").exists():
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise RuntimeError("Extraction inconsistent: configuration.yaml missing after extract.")
+    staging = temp_dir / f".extract_{target.name}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp.replace(target)
+    try:
+        _log(f"Extracting: {backup.name} -> {staging.name}")
+        before = backup.stat()
+        files, out_of_scope, skipped = _extract_to_staging(backup, staging, hassio_tar, scope)
+        after = backup.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise RuntimeError("Backup changed during extraction, it will be retried.")
+
+        if _REQUIRED_FILE not in files:
+            raise RuntimeError(f"Extraction refused: {_DATA_PREFIX}{_REQUIRED_FILE} is absent.")
+
+        present, missing = _top_level_paths(files, scope)
+        _report_inline_credentials(staging, files)
+        write_manifest(
+            manifests_dir,
+            target.name,
+            dict(sorted(files.items())),
+            backup=backup.name,
+            backup_sha256=backup_sha,
+            scope=scope.name,
+        )
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(target):
+            moved = move_to_quarantine(
+                target, quarantine_dir, dt.datetime.now().strftime("%Y-%m-%d")
+            )
+            _log(f"Previous version moved to quarantine: {moved}")
+        try:
+            staging.replace(target)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                raise RuntimeError(
+                    "--temp-dir and --versions-dir must be on the same filesystem "
+                    "(and in the same container volume): atomic commit is impossible"
+                ) from exc
+            raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
     status = "partial" if missing else "ok"
-    _log(f"Version created: {target.name} [{status}]")
+    _log(f"Version created: {target.name} [{status}] ({len(files)} files)")
+    if missing:
+        _log(f"Tolerated absent paths: {len(missing)}")
+    if skipped:
+        _log(f"WARNING: links or special files not archived: {', '.join(skipped[:5])}")
+    if out_of_scope:
+        _log(
+            f"WARNING: {len(out_of_scope)} configuration file(s) of this backup are outside "
+            f"the '{scope.name}' scope and were NOT archived: "
+            f"{', '.join(sorted(out_of_scope)[:5])} (see --profile standard)"
+        )
 
     return ExtractionResult(
         status=status,
         target=target,
         extracted_paths=present,
         missing_paths=missing,
+        files=files,
+        out_of_scope=sorted(out_of_scope),
+        skipped=skipped,
     )
 
 
@@ -395,12 +532,14 @@ def _state_entry(
     backup: Path,
     backup_sha: str,
     target_name: str,
-    meta: Dict,
+    meta: dict,
     status: str,
-    extracted_paths: List[str],
-    missing_paths: List[str],
+    extracted_paths: list[str],
+    missing_paths: list[str],
     error: str,
-) -> Dict:
+    scope: str,
+    out_of_scope: list[str] | None = None,
+) -> dict:
     return {
         "sha256": backup_sha,
         "version_dir": target_name,
@@ -412,6 +551,9 @@ def _state_entry(
         "extracted_paths": extracted_paths,
         "missing_paths": missing_paths,
         "error": error,
+        "scope": scope,
+        "out_of_scope_count": len(out_of_scope or []),
+        "out_of_scope_sample": (out_of_scope or [])[:_SAMPLE_SIZE],
     }
 
 
@@ -421,18 +563,23 @@ def _process(
     versions_dir: Path,
     temp_dir: Path,
     state_path: Path,
-    hassio_tar: Path,
+    hassio_tar: Path | None,
     latest_only: bool,
-    limit: Optional[int],
-    since_date: Optional[dt.datetime],
+    limit: int | None,
+    since_date: dt.datetime | None,
     force: bool,
     dry_run: bool,
     continue_on_error: bool,
-) -> int:
-    versions_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-
+    scope: Scope = NUMBERED,
+    manifests_dir: Path | None = None,
+    quarantine_dir: Path | None = None,
+    restore_missing: bool = False,
+    stabilization_delay: int = 0,
+) -> tuple[int, int]:
+    """Returns (processed, failed)."""
     _check_prerequisites(backup_dir, hassio_tar)
+    manifests_dir = manifests_dir or state_path.parent / "manifests"
+    quarantine_dir = quarantine_dir or versions_dir / "_quarantine"
 
     state = _load_state(state_path)
 
@@ -441,46 +588,79 @@ def _process(
 
     if not backups:
         _log("No backups found matching the current filters.")
-        return 0
+        return 0, 0
+
+    if not dry_run:
+        versions_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+
+    candidates: list[tuple[Path, dict]] = []
+    for backup, meta in backups:
+        previous = state.get(backup.name, {})
+        done = (
+            not force
+            and previous.get("status") in ("ok", "partial")
+            and previous.get("sha256") == sha256_file(backup)
+        )
+        if done:
+            version = str(previous.get("version_dir") or _version_dir_name(backup, meta))
+            if os.path.lexists(versions_dir / version):
+                _log(f"Already processed, skipping: {backup.name}")
+                continue
+            if not restore_missing:
+                # Quarantined or purged by the retention workflow: extracting
+                # it again would silently undo a retention decision.
+                _log(
+                    f"Already processed, version no longer in the archive root, skipping: "
+                    f"{backup.name} (use --restore-missing to extract it again)"
+                )
+                continue
+        candidates.append((backup, meta))
+
+    unstable = _unstable_backups(
+        [backup for backup, _ in candidates], 0 if dry_run else stabilization_delay
+    )
 
     processed = 0
     failed = 0
 
-    for backup, meta in backups:
-        backup_sha = _sha256_file(backup)
-        target_name = _version_dir_name(backup, meta)
-        target = versions_dir / target_name
-
-        previous = state.get(backup.name, {})
-        already_done = (
-            previous.get("status") in ("ok", "partial")
-            and previous.get("sha256") == backup_sha
-            and target.exists()
-        )
-
-        if already_done and not force:
-            _log(f"Already processed, skipping: {backup.name}")
+    for backup, meta in candidates:
+        if backup in unstable:
+            _log(f"Backup still being written, postponed: {backup.name}")
             continue
 
+        target_name = _version_dir_name(backup, meta)
         _log(f"Candidate: {backup.name}")
         _log(f"Target version: {target_name}")
 
         if dry_run:
             continue
 
+        backup_sha = ""
         try:
+            backup_sha = sha256_file(backup)
             result = _extract_backup(
-                backup, target, temp_dir, hassio_tar, force=force
+                backup,
+                backup_sha,
+                versions_dir / target_name,
+                temp_dir,
+                hassio_tar,
+                force=force,
+                scope=scope,
+                manifests_dir=manifests_dir,
+                quarantine_dir=quarantine_dir,
             )
             state[backup.name] = _state_entry(
                 backup=backup,
                 backup_sha=backup_sha,
-                target_name=target.name,
+                target_name=target_name,
                 meta=meta,
                 status=result.status,
                 extracted_paths=result.extracted_paths,
                 missing_paths=result.missing_paths,
                 error="",
+                scope=scope.name,
+                out_of_scope=result.out_of_scope,
             )
             _save_state(state_path, state)
             processed += 1
@@ -488,17 +668,24 @@ def _process(
         except Exception as exc:
             failed += 1
             _log(f"Extraction failed: {backup.name}: {exc}")
-            state[backup.name] = _state_entry(
-                backup=backup,
-                backup_sha=backup_sha,
-                target_name=target_name,
-                meta=meta,
-                status="failed",
-                extracted_paths=[],
-                missing_paths=[],
-                error=str(exc),
-            )
-            _save_state(state_path, state)
+            previous = state.get(backup.name, {})
+            if force and previous.get("status") in ("ok", "partial") and (
+                versions_dir / str(previous.get("version_dir"))
+            ).exists():
+                _log("Previous version kept, state unchanged.")
+            else:
+                state[backup.name] = _state_entry(
+                    backup=backup,
+                    backup_sha=backup_sha,
+                    target_name=target_name,
+                    meta=meta,
+                    status="failed",
+                    extracted_paths=[],
+                    missing_paths=[],
+                    error=str(exc),
+                    scope=scope.name,
+                )
+                _save_state(state_path, state)
             if not continue_on_error:
                 raise
 
@@ -508,14 +695,14 @@ def _process(
     if failed:
         _log(f"Failed extractions: {failed}")
 
-    return processed
+    return processed, failed
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="extract",
         description=(
@@ -548,8 +735,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--hassio-tar",
         default=os.environ.get("HSA_HASSIO_TAR", ""),
         help=(
-            "Path to the hassio-tar binary used to decrypt backups. "
-            "Can also be set via HSA_HASSIO_TAR."
+            "Path to a hassio-tar compatible binary used to decrypt backups. "
+            "Can also be set via HSA_HASSIO_TAR. When omitted, encrypted backups "
+            "are decrypted natively (requires ha-state-archive[decrypt])."
         ),
     )
     parser.add_argument(
@@ -571,7 +759,51 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Re-extract even if the backup has already been processed.",
+        help=(
+            "Re-extract even if the backup has already been processed. "
+            "An existing version is moved to quarantine, never deleted."
+        ),
+    )
+    parser.add_argument(
+        "--restore-missing",
+        action="store_true",
+        help=(
+            "Extract again processed backups whose version is no longer in the "
+            "archive root (lost, quarantined or purged)."
+        ),
+    )
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument(
+        "--profile",
+        choices=sorted(PROFILES),
+        default=None,
+        help=(
+            "Archived file set. 'numbered' (default): fixed 00_* to 19_* layout. "
+            "'standard': every YAML file Home Assistant may load, any layout."
+        ),
+    )
+    scope_group.add_argument(
+        "--scope",
+        default=None,
+        metavar="FILE",
+        help="YAML file defining a custom scope with 'include' and 'exclude' globs.",
+    )
+    parser.add_argument(
+        "--manifests-dir",
+        default=None,
+        help="Integrity manifests directory. Default: 'manifests' next to the state file.",
+    )
+    parser.add_argument(
+        "--quarantine-dir",
+        default=None,
+        help="Where --force moves replaced versions. Default: <versions-dir>/_quarantine.",
+    )
+    parser.add_argument(
+        "--stabilization-delay",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="Postpone backups whose size or date changes during this delay. Default: 0.",
     )
     parser.add_argument(
         "--dry-run",
@@ -586,37 +818,44 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if not args.hassio_tar:
-        _fail(
-            "hassio-tar path is required. "
-            "Use --hassio-tar or set HSA_HASSIO_TAR."
-        )
+    _load_password_file()
 
     try:
         since_date = _parse_date_arg(args.since_date)
-    except ValueError as exc:
+        scope = load_scope(Path(args.scope)) if args.scope else PROFILES[args.profile or "numbered"]
+    except (ValueError, ScopeError) as exc:
         _fail(str(exc))
-        return 1  # unreachable, satisfies type checker
+        return EXIT_FATAL  # unreachable, satisfies type checker
 
+    state_path = Path(args.state)
     try:
-        _process(
-            backup_dir=Path(args.backup_dir),
-            versions_dir=Path(args.versions_dir),
-            temp_dir=Path(args.temp_dir),
-            state_path=Path(args.state),
-            hassio_tar=Path(args.hassio_tar),
-            latest_only=args.latest_only,
-            limit=args.limit,
-            since_date=since_date,
-            force=args.force,
-            dry_run=args.dry_run,
-            continue_on_error=not args.stop_on_error,
-        )
+        with _exclusive_run(state_path):
+            _, failed = _process(
+                backup_dir=Path(args.backup_dir),
+                versions_dir=Path(args.versions_dir),
+                temp_dir=Path(args.temp_dir),
+                state_path=state_path,
+                hassio_tar=Path(args.hassio_tar) if args.hassio_tar else None,
+                latest_only=args.latest_only,
+                limit=args.limit,
+                since_date=since_date,
+                force=args.force,
+                dry_run=args.dry_run,
+                continue_on_error=not args.stop_on_error,
+                scope=scope,
+                manifests_dir=Path(args.manifests_dir) if args.manifests_dir else None,
+                quarantine_dir=Path(args.quarantine_dir) if args.quarantine_dir else None,
+                restore_missing=args.restore_missing,
+                stabilization_delay=args.stabilization_delay,
+            )
+    except BusyError as exc:
+        _log(f"Nothing done: {exc}")
+        return EXIT_BUSY
     except Exception as exc:
         _log(f"FATAL: {exc}")
-        return 1
+        return EXIT_FATAL
 
-    return 0
+    return EXIT_BACKUP_FAILED if failed else EXIT_OK
 
 
 if __name__ == "__main__":

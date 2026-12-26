@@ -1,6 +1,6 @@
 [project]
 name = "ha-state-archive"
-version = "0.9.0"
+version = "0.10.0"
 description = "A structured archival system for Home Assistant focused on automated auditing, state versioning and configuration integrity."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,6 +26,9 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Home Automation",
     "Topic :: System :: Archiving",
     "Topic :: System :: Systems Administration"
@@ -33,12 +36,19 @@ classifiers = [
 
 dependencies = [
     "PyYAML>=6.0",
-    "paho-mqtt>=2.1.0"
+    "paho-mqtt>=2.1.0",
+    # The library Home Assistant uses to derive entity ids.
+    "python-slugify>=8.0.4,<9"
 ]
 
 [project.optional-dependencies]
+# Native decryption of backups, with the library Home Assistant uses.
+decrypt = [
+    "securetar>=2026.10.0",
+]
 dev = [
     "pytest",
+    "securetar>=2026.10.0",
 ]
 
 [project.scripts]
@@ -48,11 +58,14 @@ ha-state-diff         = "ha_state_archive.diff.release_diff:main"
 ha-state-retention    = "ha_state_archive.retention.retention_manager:main"
 ha-state-purge        = "ha_state_archive.retention.quarantine_purger:main"
 ha-state-publish-mqtt = "ha_state_archive.mqtt.publish_audit_mqtt:main"
+ha-state-verify       = "ha_state_archive.tools.verify:main"
 ha-state-init         = "ha_state_archive.tools.init_project:main"
 
 [project.urls]
 Homepage = "https://github.com/antoinevalentinHA/ha-state-archive"
 Repository = "https://github.com/antoinevalentinHA/ha-state-archive"
+Issues = "https://github.com/antoinevalentinHA/ha-state-archive/issues"
+Changelog = "https://github.com/antoinevalentinHA/ha-state-archive/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["setuptools>=68"]
