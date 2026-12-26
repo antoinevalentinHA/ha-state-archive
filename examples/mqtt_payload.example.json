@@ -1,10 +1,13 @@
 {
   "contract_version": "1.0.0",
-  "engine_version": "1.1.1",
+  "engine_version": "1.2.0",
   "published_at": "2026-01-01T00:00:00Z",
   "audited_version": "2026-01-01_00-00_HomeAssistant",
   "verdict": "ok",
   "total_anomalies": 0,
   "anomaly_categories": [],
-  "report_path": "/reports/latest.md"
+  "report_path": "/reports/latest.md",
+  "analysis_complete": true,
+  "analysed_files": 42,
+  "coverage_problems": 0
 }

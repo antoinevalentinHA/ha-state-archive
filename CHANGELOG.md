@@ -4,6 +4,67 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [0.10.0] — Unreleased
+
+Third-party adoption and archive safety release.
+
+Makes the project usable on any Home Assistant installation, reads current encrypted backups without an external binary, and closes several ways of losing or exposing data.
+
+### Upgrading
+
+- Nothing changes in the set of archived files unless you choose a profile. If your configuration does not follow the `00_*` to `19_*` layout, use `--profile standard` (`HSA_PROFILE=standard`): until now only `configuration.yaml` and a few files were archived.
+- The audit sees more. A first run may report anomalies that already existed, and stop reporting others.
+- Exit codes are stricter: `ha-state-extract` returns `3` when a backup fails, `ha-state-retention` and `ha-state-purge` return `1` on an invalid configuration and `2` when an operation fails. They used to return `0`, or a traceback.
+- Retention and purge policies are validated. An incomplete policy that was tolerated is now refused, before any action.
+- Versions archived earlier have no manifest: `ha-state-verify --record-missing` records one.
+- Diff reports generated earlier may contain credentials: regenerate them with `--force`, or delete them.
+- New dependency: `python-slugify`.
+
+### Added
+
+- `ingestion`: native decryption of SecureTar backups, including v3 (Home Assistant 2026.4 and later), with the `decrypt` extra. `hassio-tar` becomes optional. Unencrypted backups, `homeassistant.tar`, and archives with or without `./` prefix are supported.
+- `ingestion`: `--profile standard` for any configuration layout, `--scope` for a custom one. `secrets.yaml` and credential stores are excluded in every case. Files left out of the archive are reported.
+- `ingestion`: `--restore-missing`, `--stabilization-delay`, `--manifests-dir`, `--quarantine-dir`, `HASSIO_PASSWORD_FILE`, and a warning when clear-text credentials are archived.
+- `ha-state-verify`: integrity manifests and verification of archived versions.
+- `diff`: `--compare` for any two versions, without release tags.
+- `audit`: analysis coverage, in the report and in the verdict (`analysis_complete`, `analysed_files`, `coverage_problems`).
+- `audit`: `unreadable_yaml` anomaly; `unregistered_entity_reference`, `ui_managed_helper`, `removed_template_syntax` and `duplicate_yaml_key` observations; `ui_managed_domains` setting. `--config` is optional.
+- `mqtt`: TLS, error verdicts sent when the extraction fails.
+- `init`: purge policy and audit configuration.
+- Container image: decryption, `ha-state-pipeline`, `ha-state-watch`. Compose, MQTT, scope and Home Assistant examples, which were empty or missing.
+- Documentation: quick start, corpus contract, sensitive data, recovery.
+
+### Changed
+
+- `audit` 1.2.0: files are analysed for the integration that loads them, following includes, packages and labelled keys, instead of the name of their directory.
+- `audit`: groups and scenes are searched for references.
+- `audit`: entity ids are derived from names with the library Home Assistant uses (`°`, `œ`, `ß`, non-Latin scripts...).
+- `diff`: credential values are masked, `--no-redact` disables it. `secrets.yaml` is excluded.
+- `scripts/watch_new_backup.sh`: watches the backups when `HSA_BACKUP_DIR` is set, instead of the versions that the pipeline creates.
+- `scripts/run_pipeline.sh`: `HSA_AUDIT_CONFIG`, `HSA_HASSIO_TAR` and MQTT are optional.
+- `init`: the generated retention policy uses the `quarantine/` directory that the command creates.
+
+### Fixed
+
+- `ingestion`: a file name could execute shell commands. No shell is used any more.
+- `ingestion`: `--force` deleted the existing version before extracting, and lost it on failure. It is now quarantined, after success.
+- `ingestion`: a truncated or corrupted backup could be reported as a success. The whole stream is verified.
+- `ingestion`: quarantined or purged versions were extracted again.
+- `ingestion`: a run interrupted before saving its state failed forever. Concurrent runs are refused.
+- `audit`: YAML files with tags other than `!secret` were dropped silently. Unreadable files and an unusable audit configuration are now explicit.
+- `audit`: false `broken_reference` for `sun.sun`, `zone.home`, and entities declared without `unique_id`; references missed in multi-line templates, `states.domain.object`, and scenes; comments taken for references.
+- `audit`: includes could read files outside the version.
+- `retention`: versions of the same day were not ordered by time, so that the most recent one could be quarantined and an older one kept.
+- `retention`: a protected version whose label is a single word was not recognised as protected.
+- `retention`: an artifact could be nested into another one already in quarantine.
+- `purge`: `true` was accepted as a number of days, and a dated symbolic link redirected the deletion to another folder.
+- `retention`, `purge`: a report is written before acting. No trace, no action.
+- `mqtt`: a refused connection was reported as a timeout, and a publication could wait forever.
+- `scripts`: missing executable permission, modules not found without installation, `@eaDir` audited as the latest version, verdict of an older version left in place after a failure.
+- `docs`: files that were not UTF-8, container tags written with a `v` prefix.
+
+---
+
 ## [0.9.0] — 2026-05-22
 
 Release diff anchor model release.

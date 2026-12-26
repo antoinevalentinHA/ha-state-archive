@@ -127,3 +127,40 @@ def test_I6_install_check_no_fail_after_apply(tmp_path):
     )
     # exit 0 (ready) or 1 (warnings) are both acceptable
     assert result.returncode in (0, 1)
+
+
+# ---------------------------------------------------------------------------
+# I7 — generated configuration is accepted by the modules that read it
+# ---------------------------------------------------------------------------
+
+def test_I7_generated_configuration_is_usable(tmp_path):
+    from ha_state_archive.audit.audit_engine import _load_audit_config
+    from ha_state_archive.retention import quarantine_purger, retention_manager
+
+    root = tmp_path / "ha_archive"
+    run_init(root, apply=True)
+    for name in ("2026-05-14_02-30_Automatic_backup_a", "2026-05-15_02-30_Automatic_backup_b"):
+        (root / "versions" / name).mkdir()
+    policy = root / RETENTION_POLICY
+    policy.write_text(policy.read_text().replace("keep_count: 10", "keep_count: 1"))
+
+    assert retention_manager.main([
+        "--root", str(root / "versions"), "--policy", str(policy),
+        "--report", str(root / "reports/r.md"), "--apply"]) == 0
+    # One quarantine, the one this tool created.
+    assert len(list((root / "quarantine").glob("*/*"))) == 1
+    assert len(list((root / "versions").iterdir())) == 1
+
+    errors = quarantine_purger.validate_policy(
+        quarantine_purger.load_policy(root / "config/purge_policy.yaml"))
+    assert errors == [quarantine_purger.ERROR_ALLOW_PURGE], "purge must be disabled by default"
+    _load_audit_config(root / "config/audit_config.yaml")
+
+
+# ---------------------------------------------------------------------------
+# I8 — the standalone script and the installed command are the same file
+# ---------------------------------------------------------------------------
+
+def test_I8_standalone_script_matches_the_package():
+    packaged = INIT_SCRIPT.parent.parent / "src/ha_state_archive/tools/init_project.py"
+    assert INIT_SCRIPT.read_bytes() == packaged.read_bytes()
