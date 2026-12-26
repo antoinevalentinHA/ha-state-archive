@@ -81,7 +81,8 @@ def _has_external_config_entry(raw_entity: dict[str, Any]) -> bool:
 
 
 def _iter_registry_entities(payload: dict[str, Any]) -> Iterable[dict[str, Any]]:
-    entities = payload.get("data", {}).get("entities")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    entities = data.get("entities") if isinstance(data, dict) else None
     if not isinstance(entities, list):
         raise RegistryReaderError(
             "Unexpected structure: data.entities key is missing or is not a list."
@@ -108,7 +109,7 @@ def load_registry_entities(
 
     try:
         payload = json.loads(registry_file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RegistryReaderError(
             f"Invalid JSON in {registry_file}: {exc}"
         ) from exc

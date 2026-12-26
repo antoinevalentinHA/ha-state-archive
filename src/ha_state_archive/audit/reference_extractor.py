@@ -1,26 +1,28 @@
+"""reference_extractor.py -- entity references found in the configuration."""
+
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-import yaml
-
-
-# ---------------------------------------------------------------------------
-# Scope
-# ---------------------------------------------------------------------------
-
-_SCOPED_DIRS = {
-    "10_scripts",
-    "11_automations",
-    "12_template_sensors",
-    "13_sensor_platforms",
-}
+from ha_state_archive.audit.declaration_extractor import ENTITY_DOMAINS
+from ha_state_archive.audit.include_resolver import Configuration, Include, Text
 
 RefType = Literal["structured", "jinja_simple", "jinja_dynamic"]
 ContextType = Literal["automation", "script", "template", "sensor_platform", "other"]
+
+_CONTEXTS: dict[str, ContextType] = {
+    "automation": "automation",
+    "script": "script",
+    "template": "template",
+    "sensor": "sensor_platform",
+    "binary_sensor": "sensor_platform",
+    "scene": "other",
+    "group": "other",
+    **{domain: "other" for domain in ENTITY_DOMAINS - {"sensor", "binary_sensor"}},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -41,42 +43,27 @@ class EntityReference:
 class ReferenceResult:
     references: list[EntityReference] = field(default_factory=list)
     dynamic_refs: list[EntityReference] = field(default_factory=list)
-    skipped_files: list[str] = field(default_factory=list)
-    parse_errors: list[str] = field(default_factory=list)
-
-
-@dataclass
-class ReferenceSummary:
-    total_static: int
-    total_dynamic: int
-    unique_entity_ids: int
-    by_context: dict[str, int]
-    by_ref_type: dict[str, int]
-    skipped_files: int
-    parse_errors: int
 
 
 # ---------------------------------------------------------------------------
-# Jinja patterns
+# Patterns
 # ---------------------------------------------------------------------------
 
-_JINJA_SIMPLE_FUNCS = r"(?:states|is_state|state_attr|has_value|is_state_attr)"
+_FUNCS = r"\b(?:states|is_state|state_attr|has_value|is_state_attr)"
+_ID = r"[a-z_]+\.[a-zA-Z0-9_]+"
 
-_JINJA_SIMPLE_RE = re.compile(
-    r"\b" + _JINJA_SIMPLE_FUNCS +
-    r"""\s*\(\s*['"]([a-z_]+\.[a-zA-Z0-9_]+)['"]""",
+# The closing parenthesis or comma matters: `states('sensor.a' ~ x)` builds a
+# name, it does not reference `sensor.a`.
+_JINJA_SIMPLE_RE = re.compile(_FUNCS + rf"""\s*\(\s*(['"])({_ID})\1\s*(?=[,)])""")
+_JINJA_FILTER_RE = re.compile(
+    rf"""(['"])({_ID})\1\s*\|\s*(?:states|is_state|state_attr|has_value|is_state_attr)\b"""
 )
+_JINJA_CALL_RE = re.compile(_FUNCS + r"\s*\(")
+_JINJA_ATTRIBUTE_RE = re.compile(r"\bstates\.([a-z_]+)\.([a-zA-Z0-9_]+)\b(?!\s*\()")
+_JINJA_EXPAND_RE = re.compile(r"\b(?:expand|area_entities|device_entities)\s*\(")
+_JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
 
-_JINJA_DYNAMIC_RE = re.compile(
-    r"\b" + _JINJA_SIMPLE_FUNCS +
-    r"""\s*\(\s*(?!['"][a-z_]+\.[a-zA-Z0-9_]+['"])""",
-)
-
-_JINJA_EXPAND_RE = re.compile(
-    r"\b(?:expand|area_entities|device_entities)\s*\(",
-)
-
-_ENTITY_ID_RE = re.compile(r"^[a-z_]+\.[a-zA-Z0-9_]+$")
+_ENTITY_ID_RE = re.compile(rf"^{_ID}$")
 
 # Structured YAML keys that carry entity_id values.
 # "to" / "from" intentionally excluded:
@@ -84,241 +71,107 @@ _ENTITY_ID_RE = re.compile(r"^[a-z_]+\.[a-zA-Z0-9_]+$")
 _STRUCTURED_KEYS = {"entity_id", "entity", "entities"}
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 def _is_valid_entity_id(value: str) -> bool:
     return bool(_ENTITY_ID_RE.match(value))
 
 
-def _infer_context(file_path: Path, ha_root: Path) -> ContextType:
-    try:
-        rel = file_path.relative_to(ha_root)
-    except ValueError:
-        return "other"
-    first = rel.parts[0] if rel.parts else ""
-    mapping: dict[str, ContextType] = {
-        "10_scripts": "script",
-        "11_automations": "automation",
-        "12_template_sensors": "template",
-        "13_sensor_platforms": "sensor_platform",
-    }
-    return mapping.get(first, "other")
-
-
-def _in_scope(file_path: Path, ha_root: Path) -> bool:
-    try:
-        rel = file_path.relative_to(ha_root)
-    except ValueError:
-        return False
-    return rel.parts[0] in _SCOPED_DIRS if rel.parts else False
+def _is_template(value: str) -> bool:
+    return "{{" in value or "{%" in value
 
 
 # ---------------------------------------------------------------------------
-# Permissive YAML loader
+# Extraction
 # ---------------------------------------------------------------------------
 
-def _load_yaml_permissive(content: str, file_path: Path) -> tuple[object, str | None]:
-    class _Loader(yaml.SafeLoader):
-        pass
+class _Extractor:
+    def __init__(self, config: Configuration) -> None:
+        self.config = config
+        self.result = ReferenceResult()
+        # A file included twice under the same integration counts once.
+        self.seen: set[tuple[str, Path]] = set()
 
-    def _passthrough_multi(loader: yaml.SafeLoader, tag_suffix: str, node: yaml.Node) -> object:
-        if isinstance(node, yaml.ScalarNode):
-            return loader.construct_scalar(node)
-        if isinstance(node, yaml.SequenceNode):
-            return loader.construct_sequence(node)
-        if isinstance(node, yaml.MappingNode):
-            return loader.construct_mapping(node)
-        return None
+    def _add(self, entity_id: str, kind: RefType, context: ContextType, file: Path,
+             line: int | None, snippet: str) -> None:
+        target = (
+            self.result.dynamic_refs if kind == "jinja_dynamic" else self.result.references
+        )
+        target.append(EntityReference(entity_id, kind, context, file, line, snippet[:120]))
 
-    _Loader.add_multi_constructor("!", _passthrough_multi)
-
-    try:
-        return yaml.load(content, Loader=_Loader), None
-    except yaml.YAMLError as exc:
-        return None, f"{file_path}: {exc}"
-
-
-# ---------------------------------------------------------------------------
-# Structured YAML extraction
-# ---------------------------------------------------------------------------
-
-def _collect_entity_values(
-    value: object,
-    context: ContextType,
-    file_path: Path,
-    result: ReferenceResult,
-) -> None:
-    def _append(eid: str) -> None:
-        result.references.append(EntityReference(
-            entity_id=eid,
-            ref_type="structured",
-            context_type=context,
-            file_path=file_path,
-            line_no=None,
-            raw_snippet=eid,
-        ))
-
-    if isinstance(value, str):
-        candidate = value.strip()
-        if _is_valid_entity_id(candidate):
-            _append(candidate)
-        else:
-            # CSV fallback (rare but observed in real HA configurations)
-            for part in (p.strip() for p in candidate.split(",")):
+    def structured(self, value: Any, context: ContextType, file: Path, domain: str) -> None:
+        """Value of an `entity_id`-like key."""
+        if isinstance(value, str):
+            if _is_template(value):
+                self.jinja(value, context, file)
+                return
+            # CSV form: rare but accepted by Home Assistant.
+            for part in (p.strip() for p in value.split(",")):
                 if _is_valid_entity_id(part):
-                    _append(part)
+                    self._add(part, "structured", context, file,
+                              getattr(value, "line", None), part)
+        elif isinstance(value, list):
+            for item in value:
+                self.structured(item, context, file, domain)
+        elif isinstance(value, dict):
+            for key, body in value.items():
+                if isinstance(key, str) and _is_valid_entity_id(key):  # scene entities
+                    self._add(str(key), "structured", context, file,
+                              getattr(key, "line", None), key)
+                else:
+                    self.walk({key: body}, context, file, domain, ())
+        elif isinstance(value, Include):
+            for _, data, origin in self.config.open(value, file, domain):
+                self.structured(data, context, origin, domain)
 
-    elif isinstance(value, list):
-        for item in value:
-            if isinstance(item, str):
-                candidate = item.strip()
-                if _is_valid_entity_id(candidate):
-                    _append(candidate)
+    def jinja(self, text: str, context: ContextType, file: Path) -> None:
+        first_line = getattr(text, "line", 1)
+        # Blank out comments, keeping offsets.
+        body = _JINJA_COMMENT_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+        lines = text.splitlines() or [""]
 
+        def add(entity_id: str, kind: RefType, offset: int) -> None:
+            index = min(body.count("\n", 0, offset), len(lines) - 1)
+            self._add(entity_id, kind, context, file, first_line + index, lines[index].strip())
 
-def _extract_structured(
-    node: object,
-    context: ContextType,
-    file_path: Path,
-    result: ReferenceResult,
-    _depth: int = 0,
-) -> None:
-    if _depth > 40:
-        return
+        static = set()
+        for match in _JINJA_SIMPLE_RE.finditer(body):
+            static.add(match.start())
+            add(match.group(2), "jinja_simple", match.start())
+        for match in _JINJA_FILTER_RE.finditer(body):
+            add(match.group(2), "jinja_simple", match.start())
+        for match in _JINJA_ATTRIBUTE_RE.finditer(body):
+            add(f"{match.group(1)}.{match.group(2)}", "jinja_simple", match.start())
+        for match in _JINJA_CALL_RE.finditer(body):
+            if match.start() not in static:
+                add("<dynamic>", "jinja_dynamic", match.start())
+        for match in _JINJA_EXPAND_RE.finditer(body):
+            add("<expand_or_area>", "jinja_dynamic", match.start())
 
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if not isinstance(key, str):
-                continue
-            if key in _STRUCTURED_KEYS:
-                _collect_entity_values(value, context, file_path, result)
-            else:
-                _extract_structured(value, context, file_path, result, _depth + 1)
-
-    elif isinstance(node, list):
-        for item in node:
-            _extract_structured(item, context, file_path, result, _depth + 1)
-
-
-# ---------------------------------------------------------------------------
-# Jinja extraction
-# ---------------------------------------------------------------------------
-
-def _extract_jinja(
-    content: str,
-    context: ContextType,
-    file_path: Path,
-    result: ReferenceResult,
-) -> None:
-    for line_no, line in enumerate(content.splitlines(), start=1):
-        seen_on_line: set[str] = set()
-
-        for match in _JINJA_SIMPLE_RE.finditer(line):
-            eid = match.group(1)
-            if not _is_valid_entity_id(eid):
-                continue
-
-            if eid.endswith("_"):
-                key = f"<prefix:{eid}>"
-                if key not in seen_on_line:
-                    seen_on_line.add(key)
-                    result.dynamic_refs.append(EntityReference(
-                        entity_id=key,
-                        ref_type="jinja_dynamic",
-                        context_type=context,
-                        file_path=file_path,
-                        line_no=line_no,
-                        raw_snippet=line.strip()[:120],
-                    ))
-            else:
-                result.references.append(EntityReference(
-                    entity_id=eid,
-                    ref_type="jinja_simple",
-                    context_type=context,
-                    file_path=file_path,
-                    line_no=line_no,
-                    raw_snippet=line.strip()[:120],
-                ))
-
-        has_simple = bool(_JINJA_SIMPLE_RE.search(line))
-
-        if not has_simple and _JINJA_DYNAMIC_RE.search(line):
-            result.dynamic_refs.append(EntityReference(
-                entity_id="<dynamic>",
-                ref_type="jinja_dynamic",
-                context_type=context,
-                file_path=file_path,
-                line_no=line_no,
-                raw_snippet=line.strip()[:120],
-            ))
-
-        if _JINJA_EXPAND_RE.search(line):
-            result.dynamic_refs.append(EntityReference(
-                entity_id="<expand_or_area>",
-                ref_type="jinja_dynamic",
-                context_type=context,
-                file_path=file_path,
-                line_no=line_no,
-                raw_snippet=line.strip()[:120],
-            ))
+    def walk(self, value: Any, context: ContextType, file: Path, domain: str,
+             stack: tuple[Path, ...]) -> None:
+        if isinstance(value, dict):
+            for key, body in value.items():
+                if isinstance(key, str) and key in _STRUCTURED_KEYS:
+                    self.structured(body, context, file, domain)
+                else:
+                    self.walk(body, context, file, domain, stack)
+        elif isinstance(value, list):
+            for item in value:
+                self.walk(item, context, file, domain, stack)
+        elif isinstance(value, Text):
+            if _is_template(value):
+                self.jinja(value, context, file)
+        elif isinstance(value, Include):
+            for _, data, origin in self.config.open(value, file, domain):
+                Configuration.guard(origin, stack)
+                if (domain, origin) not in self.seen:
+                    self.seen.add((domain, origin))
+                    self.walk(data, context, origin, domain, (*stack, origin))
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-def extract_references(
-    resolved_files: list,
-    ha_root: Path,
-) -> ReferenceResult:
-    result = ReferenceResult()
-
-    for resolved_file in resolved_files:
-        file_path: Path = resolved_file.path
-        content: str = resolved_file.content
-
-        if not _in_scope(file_path, ha_root):
-            result.skipped_files.append(str(file_path))
-            continue
-
-        context = _infer_context(file_path, ha_root)
-
-        # Jinja extraction on raw content
-        _extract_jinja(content, context, file_path, result)
-
-        # Structured extraction on parsed document
-        data, error = _load_yaml_permissive(content, file_path)
-        if error:
-            result.parse_errors.append(error)
-            continue
-        if data is not None:
-            _extract_structured(data, context, file_path, result)
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
-
-def summarize_references(result: ReferenceResult) -> ReferenceSummary:
-    by_context: dict[str, int] = {}
-    by_ref_type: dict[str, int] = {}
-    unique_ids: set[str] = set()
-
-    for ref in result.references:
-        by_context[ref.context_type] = by_context.get(ref.context_type, 0) + 1
-        by_ref_type[ref.ref_type] = by_ref_type.get(ref.ref_type, 0) + 1
-        unique_ids.add(ref.entity_id)
-
-    return ReferenceSummary(
-        total_static=len(result.references),
-        total_dynamic=len(result.dynamic_refs),
-        unique_entity_ids=len(unique_ids),
-        by_context=dict(sorted(by_context.items())),
-        by_ref_type=dict(sorted(by_ref_type.items())),
-        skipped_files=len(result.skipped_files),
-        parse_errors=len(result.parse_errors),
-    )
+def extract_references(config: Configuration) -> ReferenceResult:
+    extractor = _Extractor(config)
+    for section in config.sections:
+        context = _CONTEXTS.get(section.domain)
+        if context is not None:
+            extractor.walk(section.value, context, section.file, section.domain, ())
+    return extractor.result
