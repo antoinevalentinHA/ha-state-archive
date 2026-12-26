@@ -40,7 +40,7 @@ Example payload:
 ```json
 {
   "contract_version": "1.0.0",
-  "engine_version": "1.1.1",
+  "engine_version": "1.2.0",
   "published_at": "2026-01-01T00:00:00Z",
   "audited_version": "2026-01-01_00-00_HomeAssistant",
   "verdict": "ok",
@@ -64,6 +64,18 @@ Example payload:
 | `total_anomalies` | integer or null | Number of detected anomalies |
 | `anomaly_categories` | array or null | Anomaly types detected (empty array when verdict is `ok`) |
 | `report_path` | string or null | Absolute path to the generated Markdown report |
+
+---
+
+## Additional fields
+
+Published since engine 1.2.0. Consumers must accept their absence.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `analysis_complete` | boolean | `false` when a part of the configuration could not be read |
+| `analysed_files` | integer | Number of YAML files read |
+| `coverage_problems` | integer | Files or directories that could not be read |
 
 ---
 
@@ -104,8 +116,21 @@ MQTT_PASSWORD="password"
 The env file parser is intentionally strict:
 - uppercase keys only;
 - quoted values only;
-- unknown lines are ignored;
+- unknown lines are ignored, with a warning giving their number but not their content;
 - missing required keys make the publisher fail with exit code `2`.
+
+---
+
+Two optional keys enable an encrypted connection, usually on port 8883:
+
+```text
+MQTT_TLS="true"
+MQTT_CA_FILE="/path/to/ca.pem"
+```
+
+Without `MQTT_TLS="true"`, credentials travel in clear text: use a trusted
+network and a dedicated broker account. Without `MQTT_CA_FILE`, the system
+certificate authorities are used.
 
 ---
 
@@ -212,6 +237,20 @@ Example:
 | `verdict_json_malformed` | Verdict JSON is invalid or incomplete |
 | `verdict_json_stale` | Verdict JSON is too old in strict freshness mode |
 | `audit_engine_unexpected_exit_code` | Audit command returned an unexpected exit code |
+| `extraction_failed` | The pipeline could not extract the backup, no audit was run |
+| `no_version_available` | The archive holds no version to audit |
+
+The last two are sent by the pipeline with `--error-reason`, instead of
+`--verdict-json` and `--audit-rc`. Messages are retained by the broker: without
+them, the verdict of an older version would hide a broken pipeline.
+
+---
+
+## Home Assistant
+
+`examples/home_assistant_sensors.example.yaml` is a ready-to-use package. It also
+watches the age of the last message, the only sign of a pipeline that no longer
+runs.
 
 ---
 

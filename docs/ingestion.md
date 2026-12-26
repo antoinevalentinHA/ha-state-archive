@@ -19,8 +19,11 @@ No file is created, renamed or deleted within it.
 ### Atomic extraction
 
 Each version is extracted into a temporary staging directory first.
-The target directory is only committed via atomic rename on success.
-A failed extraction leaves no partial version on disk.
+The backup is read to its last byte (gzip checksum, authentication tags, exit
+code of the external binary), then the target directory is committed via atomic
+rename. A failed extraction leaves no partial version on disk.
+
+`--temp-dir` and `--versions-dir` must therefore be on the same filesystem.
 
 ### Idempotent processing
 
@@ -29,10 +32,25 @@ A state file tracks processed backups.
 A backup is skipped if it has already been processed successfully
 and its hash has not changed, unless `--force` is provided.
 
+A processed backup whose version has left the archive root (quarantined, purged
+or lost) is not extracted again, which would undo a retention decision. Use
+`--restore-missing` to extract it deliberately.
+
+### Existing versions are never deleted
+
+`--force` moves the replaced version to quarantine, once the new one is
+complete. When the new extraction fails, the existing version stays in place.
+
+### Integrity manifest
+
+Each version gets a manifest listing the SHA256 and size of every file, stored
+outside the version. See `ha-state-verify` in `docs/recovery.md`.
+
 ### Decryption key never logged
 
-`HASSIO_PASSWORD` is read from the environment and passed directly
-to `hassio-tar`. It is never printed, stored or included in any report.
+`HASSIO_PASSWORD` is read from the environment and passed directly to the
+decryption backend, never on a command line. It is never printed, stored or
+included in any report.
 
 ### Partial extraction support
 
@@ -44,9 +62,22 @@ An extraction is only rejected if `configuration.yaml` is absent.
 
 ## Prerequisites
 
-- `HASSIO_PASSWORD` must be set in the environment before running.
-- `hassio-tar` must be present and executable at the path provided
-  via `--hassio-tar` or `HSA_HASSIO_TAR`.
+Encrypted backups need `HASSIO_PASSWORD` (or `HASSIO_PASSWORD_FILE`) and one of
+two decryption backends:
+
+| Backend | How | Formats |
+|---|---|---|
+| Native | `pip install 'ha-state-archive[decrypt]'` (included in the container image) | SecureTar v2 and v3 (v1 not tested) |
+| External | `--hassio-tar` or `HSA_HASSIO_TAR` with a `hassio-tar` compatible binary | Those of the binary |
+
+The native backend is [`securetar`](https://github.com/home-assistant-libs/securetar),
+the library Home Assistant itself uses. The external one is any program that
+reads the encrypted archive on its standard input, `HASSIO_PASSWORD` in its
+environment, and writes the decrypted archive, for example
+[home-assistant-decrypt-backup](https://github.com/samrocketman/home-assistant-decrypt-backup).
+When `--hassio-tar` is given, it is used.
+
+Unencrypted backups need neither.
 
 ```sh
 read -ersp 'Backup password: ' HASSIO_PASSWORD && export HASSIO_PASSWORD
@@ -54,9 +85,31 @@ read -ersp 'Backup password: ' HASSIO_PASSWORD && export HASSIO_PASSWORD
 
 ---
 
-## Extracted paths
+## Archived files
 
-The following paths are extracted from each backup when present:
+What is archived is defined by a profile or a custom scope.
+
+| Option | Content |
+|---|---|
+| `--profile standard` | Every YAML file Home Assistant may load, templates, Python scripts, whatever the layout |
+| `--profile numbered` (default) | The fixed list below |
+| `--scope FILE` | Your own `include` and `exclude` globs, see `examples/scope.example.yaml` |
+
+With the default profile, configuration files left out of the archive are
+counted in the log and in the state file.
+
+Whatever the option:
+
+- `configuration.yaml` and `.storage/core.entity_registry` are archived;
+- `secrets.yaml`, the rest of `.storage/`, `.cloud/`, databases, private keys and
+  `.env` files are never archived;
+- links and special files are not archived.
+
+`standard` also leaves out third-party code (`custom_components/`, `www/`) and
+files that usually hold clear-text credentials (`esphome/`, `zigbee2mqtt/`,
+`go2rtc.yaml`, `frigate*.yaml`). A custom scope can include them.
+
+### `numbered` profile
 
 ```text
 configuration.yaml
@@ -102,11 +155,13 @@ YYYY-MM-DD_HH-MM_<label>_<id>
 Where:
 
 - `YYYY-MM-DD_HH-MM` is the backup timestamp, derived from the backup
-  metadata, filename pattern, or file modification time (in that order);
+  metadata (the optional `<backup>_meta.json` file next to the backup, otherwise
+  the `backup.json` it contains), filename pattern, or file modification time;
 - `<label>` is derived from the backup display name;
 - `<id>` is the backup identifier or a short hash from the filename.
 
-This naming convention is shared with the retention engine.
+This naming convention is a contract shared with the other modules and with
+external tools. See `docs/corpus_contract.md`.
 
 ---
 
@@ -123,7 +178,10 @@ The state file is a JSON document tracking all processed backups:
     "status": "ok",
     "extracted_paths": ["..."],
     "missing_paths": [],
-    "error": ""
+    "error": "",
+    "scope": "standard",
+    "out_of_scope_count": 0,
+    "out_of_scope_sample": []
   }
 }
 ```
@@ -141,12 +199,12 @@ Status values:
 ## CLI usage
 
 ```sh
-python3 src/ha_state_archive/ingestion/extract.py \
+ha-state-extract \
   --backup-dir   /path/to/backups   \
   --versions-dir /path/to/versions  \
   --temp-dir     /path/to/temp      \
   --state        /path/to/state/processed_backups.json \
-  --hassio-tar   /path/to/hassio-tar \
+  --profile      standard \
   --latest-only
 ```
 
@@ -160,11 +218,17 @@ python3 src/ha_state_archive/ingestion/extract.py \
 | `--versions-dir` | Yes | Output directory for extracted version directories |
 | `--temp-dir` | Yes | Temporary directory for atomic extraction staging |
 | `--state` | Yes | Path to the JSON state file |
-| `--hassio-tar` | Yes | Path to the `hassio-tar` binary |
+| `--hassio-tar` | No | `hassio-tar` compatible binary. Default: native decryption |
+| `--profile NAME` | No | `numbered` (default) or `standard` |
+| `--scope FILE` | No | Custom scope, replaces `--profile` |
+| `--manifests-dir` | No | Integrity manifests. Default: `manifests` next to the state file |
+| `--quarantine-dir` | No | Where `--force` moves replaced versions. Default: `<versions-dir>/_quarantine` |
+| `--stabilization-delay N` | No | Postpone backups that change during N seconds. Default: 0 |
 | `--latest-only` | No | Process only the most recent backup |
 | `--limit N` | No | Process at most N most recent backups |
 | `--since-date DATE` | No | Skip backups older than DATE (`YYYY-MM-DD` or `YYYY-MM-DD_HH-MM`) |
-| `--force` | No | Re-extract even if already processed |
+| `--force` | No | Re-extract even if already processed. The existing version is quarantined |
+| `--restore-missing` | No | Extract again processed backups whose version left the archive root |
 | `--dry-run` | No | List candidates without extracting |
 | `--stop-on-error` | No | Stop on first failure instead of logging and continuing |
 
@@ -176,7 +240,8 @@ python3 src/ha_state_archive/ingestion/extract.py \
 
 | Variable | Description |
 |---|---|
-| `HASSIO_PASSWORD` | Backup decryption password. Required. Never logged. |
+| `HASSIO_PASSWORD` | Backup encryption key. Required for encrypted backups. Never logged. |
+| `HASSIO_PASSWORD_FILE` | File holding the key, for container secrets. Ignored when `HASSIO_PASSWORD` is set. |
 | `HSA_HASSIO_TAR` | Path to the `hassio-tar` binary. Used when `--hassio-tar` is not provided. |
 
 ---
@@ -185,5 +250,7 @@ python3 src/ha_state_archive/ingestion/extract.py \
 
 | Exit code | Meaning |
 |---:|---|
-| `0` | Completed successfully |
-| `1` | Fatal error (missing prerequisite, extraction failure with `--stop-on-error`) |
+| `0` | Completed successfully, or nothing to do |
+| `1` | Fatal error (missing prerequisite, invalid scope, extraction failure with `--stop-on-error`) |
+| `3` | At least one backup could not be extracted. The others were processed |
+| `75` | Another extraction is running. Nothing was done |

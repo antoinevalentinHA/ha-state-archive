@@ -52,6 +52,8 @@ The software is designed to operate outside Home Assistant itself, typically on 
 
 The project does not expose network services by default.
 
+Archived versions are not encrypted. What they contain, and what reports mask, is documented in [`docs/sensitive_data.md`](../docs/sensitive_data.md).
+
 ---
 
 ## Responsible disclosure

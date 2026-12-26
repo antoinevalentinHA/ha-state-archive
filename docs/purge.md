@@ -26,7 +26,13 @@ Permanent deletion is a high-risk operation. The engine implements multiple prot
 4. **Root protection**  
    The quarantine root itself is never deleted.
 
-5. **Dry-run by default**  
+5. **No link followed**  
+   A symbolic link in the quarantine is never followed nor purged.
+
+6. **Trace before destruction**  
+   The list of planned deletions is written before the first of them. If the report cannot be written, or is located inside the quarantine, nothing is deleted.
+
+7. **Dry-run by default**  
    Without `--apply`, the engine only simulates the purge and writes a report.
 
 ---
@@ -54,6 +60,16 @@ quarantine_min_age_days: 30
 # Master switch for permanent deletion
 allow_purge: false
 ```
+
+---
+
+## Exit codes
+
+| Exit code | Meaning |
+|---:|---|
+| `0` | Completed successfully |
+| `1` | Invalid policy, missing quarantine or unwritable report. Nothing was deleted |
+| `2` | At least one deletion failed, see the report |
 
 ---
 

@@ -37,6 +37,14 @@ The engine distinguishes:
 
 Protected and critical artifacts are preserved by policy.
 
+Artifacts are ordered by the date **and time** of their name, so that the most
+recent version of a day is the one that is kept.
+
+### Validated policy
+
+An incomplete or mistyped policy stops the run before any move, and so does a
+quarantine that would contain the archive root.
+
 ---
 
 ## Decisions
@@ -76,7 +84,19 @@ quarantine_candidate_delete: true
 
 ---
 
+An artifact is never merged into, nor written over, one already in quarantine: a
+numbered suffix is added. When the quarantine is on another filesystem, the copy
+is verified before the original is removed.
+
+Entries that belong to the system (`@eaDir`, `#recycle`, `lost+found`, hidden
+files) are ignored.
+
+---
+
 ## Reports
+
+With `--apply`, a first version of the report, listing the planned moves, is
+written before the first of them. If it cannot be written, nothing is moved.
 
 Each run produces a Markdown report containing:
 
@@ -90,6 +110,16 @@ Each run produces a Markdown report containing:
 
 ---
 
+## Exit codes
+
+| Exit code | Meaning |
+|---:|---|
+| `0` | Completed successfully |
+| `1` | Invalid policy, missing archive root or unwritable report. Nothing was moved |
+| `2` | At least one move failed, see the report |
+
+---
+
 ## Safety model
 
 The retention engine never deletes files directly.
@@ -98,14 +128,14 @@ Expected lifecycle:
 
 ```text
 source archive
-     �
-     ?
+      │
+      ▼
 retention classification
-     �
-     ?
+      │
+      ▼
 quarantine
-     �
-     ?
+      │
+      ▼
 delayed purge
 ```
 

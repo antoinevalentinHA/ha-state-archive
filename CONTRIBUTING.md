@@ -71,8 +71,11 @@ Avoid introducing unnecessary abstractions or framework-heavy patterns.
 Before submitting a pull request:
 
 ```bash
+pip install -e '.[dev]'
 pytest
 ```
+
+Tests build their own backups, including real SecureTar v2 and v3 archives. Never attach a real backup, archive or report to an issue: describe the structure, or reproduce it with invented names.
 
 Validate CLI behavior where applicable.
 
