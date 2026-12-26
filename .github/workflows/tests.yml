@@ -11,18 +11,69 @@ jobs:
   tests:
     runs-on: ubuntu-latest
 
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install package
-        run: pip install .
-
-      - name: Install test dependencies
-        run: pip install pytest
+        run: pip install '.[dev]'
 
       - name: Run tests
         run: pytest
+
+  scripts:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check shell scripts
+        run: shellcheck scripts/*.sh
+
+  image:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image
+        run: docker build -t ha-state-archive:test .
+
+      - name: Archive and audit a backup as an unprivileged user
+        run: |
+          pip install '.[dev]'
+          mkdir -p e2e/backups e2e/data
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tests")
+          import backup_factory as factory
+          source = Path("e2e/source")
+          for name, text in factory.STANDARD_LAYOUT.items():
+              path = source / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(text)
+          factory.make_encrypted_backup(Path("e2e/backups/demo.tar"), source, version=3)
+          Path("e2e/key").write_text(factory.PASSWORD)
+          PY
+          run() {
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$PWD/e2e/data:/data" -v "$PWD/e2e/backups:/backups:ro" \
+              -v "$PWD/e2e/key:/key:ro" -e HASSIO_PASSWORD_FILE=/key \
+              -e HSA_BACKUP_DIR=/backups -e HSA_PROFILE=standard \
+              -e HSA_STABILIZATION_DELAY=0 ha-state-archive:test "$@"
+          }
+          run ha-state-init --root /data --apply || test $? -eq 1
+          # The demo holds one known anomaly.
+          run ha-state-pipeline || test $? -eq 30
+          run ha-state-verify --versions-dir /data/versions --manifests-dir /data/state/manifests
+          test -f e2e/data/versions/*/packages/heating.yaml
+          test ! -e e2e/data/versions/*/secrets.yaml
