@@ -62,7 +62,8 @@ def index_tree(root: Path) -> dict[str, dict]:
     """Hash every file below `root`. Symlinks are recorded, never followed."""
     files: dict[str, dict] = {}
     for current, dirs, names in os.walk(root):
-        dirs.sort()
+        # Synology writes its thumbnails and attributes inside any folder.
+        dirs[:] = sorted(d for d in dirs if d != "@eaDir")
         for name in sorted(names + [d for d in dirs if (Path(current) / d).is_symlink()]):
             path = Path(current) / name
             relative = path.relative_to(root).as_posix()

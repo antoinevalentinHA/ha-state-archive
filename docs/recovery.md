@@ -31,6 +31,7 @@ ha-state-verify --versions-dir versions --manifests-dir state/manifests
 | `OK` | Every file is identical to what was extracted |
 | `ALTERED` | A file was modified, added or removed, or the manifest is unusable |
 | `UNVERIFIED` | No manifest: version archived before 0.10.0, or manifest lost |
+| `ABSENT` | A manifest without its version, which is not in quarantine either: purged, or lost. Compare with the purge reports. The exit code does not change |
 
 | Exit code | Meaning |
 |---:|---|
@@ -55,7 +56,7 @@ matters to you.
 |---|---|
 | A version is `ALTERED` | `ha-state-extract --force` with `--limit` or `--since-date` to select its backup. The altered version goes to quarantine, where it can be examined |
 | Versions were lost, backups remain | `ha-state-extract --restore-missing` |
-| The state file was lost | Run the extraction again. Versions with a manifest are verified and adopted. The others are refused rather than overwritten: use `--force` for those you want to extract again |
+| The state file was lost | Run the extraction again. Versions with a manifest are verified and adopted. The others are refused rather than overwritten: use `--force` for those you want to extract again. Versions that were purged come back if their backup still exists: only the state remembered them |
 | Interrupted extraction | Nothing. The next run cleans the staging directory and resumes |
 | `backup is damaged` | The `.tar` file itself is incomplete or corrupted. Copy it again from its source, then run the extraction |
 | A version was quarantined by mistake | Move it back from `quarantine/<date>/` to `versions/` before the purge delay expires |

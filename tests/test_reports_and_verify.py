@@ -33,6 +33,10 @@ def compare(root: Path, *extra: str, selectors=("previous", "latest")) -> tuple[
 # --- redaction -------------------------------------------------------------
 
 SECRETS = [
+    "command: curl -s -u admin:hunter2 http://nas/x",
+    "run: mosquitto_pub -h nas -P hunter2 -t a",
+    "run: sshpass -p 'hunter2' ssh nas",
+    "cle: 1234",
     "  password: hunter2",
     "api_key: 'abc def'",
     '- "access_token": "abc123"',
@@ -59,6 +63,8 @@ def test_credentials_are_masked(line):
     "alias: Turn on the light",
     "entity_id: sensor.token_count",
     "password:",
+    "run: mosquitto_pub -h nas -p 1883 -t a",
+    "action: script.clear_boucle",
     "  - condition: state",
 ])
 def test_harmless_lines_stay_readable(line):

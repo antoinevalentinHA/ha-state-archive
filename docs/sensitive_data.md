@@ -10,8 +10,9 @@ not, and what remains your responsibility.
 
 Whatever the options:
 
-- `secrets.yaml` and files named like it (`secrets_old.yaml`,
-  `Secrets.yaml.bak`), at any level;
+- `secrets.yaml`, any YAML file whose name contains `secret`
+  (`secrets_old.yaml`, `copy of secrets.yaml`, `Secrets.yaml.bak`), and those
+  whose name starts with `password` or `credential`, at any level;
 - `.storage/` (accounts, tokens, integration credentials) and its copies, except
   `.storage/core.entity_registry`;
 - `.cloud/`, databases, private keys, `.env` files;

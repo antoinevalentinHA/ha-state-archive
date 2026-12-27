@@ -58,6 +58,9 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `ingestion`: two backups with the same name and minute, a dangling link, or a file name with an impossible date stopped the extraction.
 - `ingestion`: a truncated or corrupted backup could be reported as a success. The whole stream is verified.
 - `ingestion`: quarantined or purged versions were extracted again.
+- `ingestion`: a passing failure (damaged or unreadable backup) erased the record of a version already archived. It could then be replaced, or come back after its purge. The record is kept, and marks the retired versions (`retired`).
+- `ingestion`: one unreadable old backup stopped the extraction of the new ones.
+- `ingestion`: a version missing from both the archive and the quarantine is reported by a warning, and as `ABSENT` by `ha-state-verify`.
 - `ingestion`: a run interrupted before saving its state failed forever. Concurrent runs are refused.
 - `audit`: YAML files with tags other than `!secret` were dropped silently. Unreadable files and an unusable audit configuration are now explicit.
 - `audit`: false `broken_reference` for `sun.sun`, `zone.home`, and entities declared without `unique_id`; references missed in multi-line templates, `states.domain.object`, and scenes; comments taken for references.

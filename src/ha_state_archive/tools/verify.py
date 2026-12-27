@@ -51,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--versions-dir", required=True, type=Path)
     parser.add_argument("--manifests-dir", required=True, type=Path)
     parser.add_argument(
+        "--quarantine-dir", type=Path, help="Defaults to <versions-dir>/_quarantine."
+    )
+    parser.add_argument(
         "--record-missing",
         action="store_true",
         help="Record a manifest for versions that have none (e.g. archived before 0.10).",
@@ -94,7 +97,19 @@ def main(argv: list[str] | None = None) -> int:
             verified += 1
             print(f"OK          {version.name} ({len(actual)} files)")
 
-    print(f"{verified} verified, {altered} altered, {unverified} without manifest")
+    present = {path.name for path in list_versions(args.versions_dir)}
+    quarantine = args.quarantine_dir or args.versions_dir / "_quarantine"
+    present |= {path.name for path in quarantine.glob("*/*")}
+    absent = sorted(
+        path.stem for path in args.manifests_dir.glob("[0-9]*.json") if path.stem not in present
+    )
+    for name in absent:
+        print(f"ABSENT      {name}: neither in the archive nor in quarantine (purged, or lost)")
+
+    print(
+        f"{verified} verified, {altered} altered, {unverified} without manifest, "
+        f"{len(absent)} absent"
+    )
     if altered:
         return EXIT_ALTERED
     return EXIT_UNVERIFIED if unverified else EXIT_OK

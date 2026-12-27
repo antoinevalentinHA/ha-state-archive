@@ -67,6 +67,7 @@ from ha_state_archive.ingestion.scope import (
 _REQUIRED_FILE = "configuration.yaml"
 _DATA_PREFIX = "data/"
 _SAMPLE_SIZE = 20
+_VERSION_NAME_RE = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:_[^/\0]*)?")
 _REPLACED_PREFIX = ".replaced-"
 _SECRETS_FILES = ("secrets.yaml", "secrets.yml")
 _MIB = 1024 * 1024
@@ -540,7 +541,7 @@ def _replace_version(
 def _quarantine_replaced(aside: Path, manifests_dir: Path, quarantine_dir: Path) -> None:
     named = aside.with_name(aside.name[len(_REPLACED_PREFIX):])
     moved = move_to_quarantine(
-        aside, quarantine_dir, dt.datetime.now().strftime("%Y-%m-%d"), name=named.name
+        aside, quarantine_dir, dt.datetime.now().strftime("%Y-%m-%d"), name=named.name + "__replaced"
     )
     old_manifest = manifests_dir / aside.name
     if old_manifest.exists():
@@ -723,6 +724,23 @@ def _state_entry(
     }
 
 
+def _note_retired(state: dict[str, dict], versions_dir: Path, quarantine_dir: Path) -> bool:
+    """Remember which versions left the archive through the quarantine: after
+    the purge, nothing else tells them from versions that were lost."""
+    quarantined = {path.name for path in quarantine_dir.glob("*/*")}
+    changed = False
+    for entry in state.values():
+        name = str(entry.get("version_dir") or "")
+        if (
+            name in quarantined
+            and entry.get("status") in ("ok", "partial")
+            and not entry.get("retired")
+            and not os.path.lexists(versions_dir / name)
+        ):
+            entry["retired"] = changed = True
+    return changed
+
+
 def _process(
     *,
     backup_dir: Path,
@@ -761,15 +779,26 @@ def _process(
         versions_dir.mkdir(parents=True, exist_ok=True)
         temp_dir.mkdir(parents=True, exist_ok=True)
         _settle_replacements(versions_dir, manifests_dir, quarantine_dir)
+        if _note_retired(state, versions_dir, quarantine_dir):
+            _save_state(state_path, state)
 
+    failed = 0
+    latest_failed = False
     candidates: list[tuple[Path, dict]] = []
     for backup, meta in backups:
         previous = state.get(backup.name, {})
-        done = (
-            not force
-            and previous.get("status") in ("ok", "partial")
-            and previous.get("sha256") == sha256_file(backup)
-        )
+        done = False
+        if not force and previous.get("status") in ("ok", "partial"):
+            try:
+                done = previous.get("sha256") == sha256_file(backup)
+            except OSError as exc:
+                # One unreadable backup must not stop the others.
+                failed += 1
+                latest_failed = latest_failed or backup == backups[-1][0]
+                _log(f"Extraction failed: {backup.name}: unreadable ({exc.strerror}), state unchanged")
+                if not continue_on_error:
+                    raise
+                continue
         if done:
             version = str(previous.get("version_dir") or _version_dir_name(backup, meta))
             if os.path.lexists(versions_dir / version):
@@ -778,10 +807,16 @@ def _process(
             if not restore_missing:
                 # Quarantined or purged by the retention workflow: extracting
                 # it again would silently undo a retention decision.
-                _log(
-                    f"Already processed, version no longer in the archive root, skipping: "
-                    f"{backup.name} (use --restore-missing to extract it again)"
-                )
+                if previous.get("retired") or any(
+                    path.name == version for path in quarantine_dir.glob("*/*")
+                ):
+                    _log(f"Already processed, version retired, skipping: {backup.name}")
+                else:
+                    _log(
+                        f"WARNING: already processed, but version {version} is neither in the "
+                        f"archive nor in quarantine: purged, or lost. Skipping {backup.name} "
+                        "(use --restore-missing to extract it again)"
+                    )
                 continue
         candidates.append((backup, meta))
 
@@ -790,8 +825,6 @@ def _process(
     )
 
     processed = 0
-    failed = 0
-    latest_failed = False
 
     for backup, meta in candidates:
         if backup in unstable:
@@ -808,7 +841,17 @@ def _process(
         backup_sha = ""
         try:
             backup_sha = sha256_file(backup)
-            if any(
+            previous = state.get(backup.name, {})
+            known_name = str(previous.get("version_dir") or "")
+            if (
+                previous.get("status") in ("ok", "partial")
+                and previous.get("sha256") == backup_sha
+                and _VERSION_NAME_RE.fullmatch(known_name)
+            ):
+                # The same backup keeps its name, even when its metadata file
+                # has disappeared or another tool named it.
+                target_name = known_name
+            elif any(
                 name != backup.name
                 and entry.get("version_dir") == target_name
                 and entry.get("status") in ("ok", "partial")
@@ -851,10 +894,10 @@ def _process(
             latest_failed = latest_failed or backup == backups[-1][0]
             _log(f"Extraction failed: {backup.name}: {exc}")
             previous = state.get(backup.name, {})
-            if force and previous.get("status") in ("ok", "partial") and (
-                versions_dir / str(previous.get("version_dir"))
-            ).exists():
-                _log("Previous version kept, state unchanged.")
+            if previous.get("status") in ("ok", "partial"):
+                # It still describes the version that was archived, or its
+                # retirement. Forgetting either would let it be made again.
+                _log("Earlier extraction still valid, state unchanged.")
             else:
                 state[backup.name] = _state_entry(
                     backup=backup,

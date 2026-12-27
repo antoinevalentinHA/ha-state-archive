@@ -198,7 +198,9 @@ Status values:
 |---|---|
 | `ok` | All expected paths were extracted |
 | `partial` | Some paths were absent but extraction succeeded |
-| `failed` | Extraction failed; error is recorded |
+| `failed` | Extraction failed and no earlier one succeeded; error is recorded |
+
+`retired: true` marks a version that went through the quarantine: it is not made again after its purge.
 
 ---
 

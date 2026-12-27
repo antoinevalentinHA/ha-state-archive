@@ -345,10 +345,79 @@ def replaced(site):
     return site
 
 
+def test_a_passing_failure_does_not_forget_what_was_archived(replaced):
+    """`failed` would let another run, or another tool, replace the version."""
+    before = replaced.entry()
+    assert replaced.run() != 0  # same file name, other content: refused
+    assert replaced.entry() == before
+
+
+def test_a_retired_version_stays_retired_after_a_damaged_backup(site, capsys):
+    backup = factory.make_backup(site.backups / "b.tar")
+    good = backup.read_bytes()
+    assert site.run() == 0
+    lot = site.versions / "_quarantine" / "2026-12-02"
+    lot.mkdir(parents=True)
+    (site.versions / VERSION).rename(lot / VERSION)
+    backup.write_bytes(good[:700])
+    assert site.run() != 0
+    assert site.entry()["retired"] is True
+    shutil.rmtree(lot)  # purged
+    backup.write_bytes(good)
+    capsys.readouterr()
+    assert site.run() == 0 and site.names() == []
+    assert "version retired" in capsys.readouterr().out
+
+
+def test_a_lost_version_is_not_mistaken_for_a_retired_one(replaced, capsys):
+    assert replaced.run("--force") == 0  # leaves the former copy in quarantine
+    shutil.rmtree(replaced.versions / VERSION)
+    capsys.readouterr()
+    assert replaced.run() == 0
+    assert "purged, or lost" in capsys.readouterr().out
+    assert "retired" not in replaced.entry()
+    assert verify(replaced) == 0
+    assert f"ABSENT      {VERSION}" in capsys.readouterr().out
+
+
+def test_an_unreadable_archived_backup_does_not_stop_the_others(site, monkeypatch):
+    old = factory.make_backup(site.backups / "2026-11-01_04-45.tar")
+    assert site.run() == 0
+    before = site.entry(old.name)
+    factory.make_backup(site.backups / "2026-12-02_04-45.tar",
+                        slug="ffff0000", date="2026-12-02T04:45:00+01:00")
+    real = extract.sha256_file
+    def broken(path):
+        if path == old:
+            raise OSError(errno.EIO, "Input/output error")
+        return real(path)
+    monkeypatch.setattr(extract, "sha256_file", broken)
+    assert site.run() == extract.EXIT_OLDER_BACKUP_FAILED
+    assert len(site.names()) == 2 and site.entry(old.name) == before
+
+
+def test_a_backup_keeps_its_name_without_its_metadata_file(site):
+    factory.make_backup(site.backups / "b.tar")
+    assert site.run() == 0
+    state = json.loads(site.state.read_text())
+    renamed = "2026-12-01_04-45_Other_name"
+    (site.versions / VERSION).rename(site.versions / renamed)
+    state["b.tar"]["version_dir"] = renamed
+    site.state.write_text(json.dumps(state))
+    assert site.run("--force") == 0
+    assert site.names() == [renamed]
+
+
+def test_nas_metadata_does_not_alter_a_version(replaced):
+    (replaced.versions / VERSION / "@eaDir").mkdir()
+    (replaced.versions / VERSION / "@eaDir" / "x").write_text("x")
+    assert verify(replaced) == 0
+
+
 def test_quarantined_version_keeps_its_manifest(replaced):
     assert replaced.run("--force") == 0
-    moved = next((replaced.versions / "_quarantine").glob(f"*/{VERSION}"))
-    manifest = json.loads(moved.with_name(VERSION + ".manifest.json").read_text())
+    moved = next((replaced.versions / "_quarantine").glob(f"*/{VERSION}__replaced"))
+    manifest = json.loads(moved.with_name(moved.name + ".manifest.json").read_text())
     assert manifest["files"] == replaced.old == extract.index_tree(moved)
     assert replaced.names() == [VERSION] and verify(replaced) == 0
 
@@ -402,6 +471,8 @@ def test_interrupted_force_never_empties_the_archive(replaced, monkeypatch, step
 @pytest.mark.parametrize("path", [
     "old/.storage/auth", "old/.cloud/production_auth.json", ".STORAGE/auth", "Secrets.yaml",
     "secrets.yaml.bak", "secrets_old.yaml", "packages/my_secrets.yaml", "secrets/mqtt.yaml",
+    "secrets copy.yaml", "secrets (1).yaml", "secrets2.yaml", "packages/copie de secrets.yaml",
+    "scripts/my_secret.yaml", "passwords.yaml", "credentials.yaml",
     "id_rsa", "keys/id_ed25519.pub", "a.PEM", ".env.local", "00_documentation/.storage/auth",
 ])
 def test_copies_of_credential_files_are_denied_everywhere(tmp_path, path):

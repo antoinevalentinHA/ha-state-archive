@@ -24,7 +24,7 @@ _WORDS = (
 # Too short to be searched inside other words: `bypass`, `pinned`, `author`.
 _KEY = (
     r"(?:[\w.\- ]{0,60}(?:" + _WORDS + r")[\w.\-]{0,60}"
-    r"|(?:[\w.\-]{0,60}[_.\-])?(?:pass|pin|auth))"
+    r"|(?:[\w.\-]{0,60}[_.\-])?(?:pass|pin|auth|cle|clef|clé))"
 )
 # key: value / "key": "value" / key = value
 _HEAD_RE = re.compile(
@@ -42,6 +42,12 @@ _MAPPING_RE = re.compile(r"\s*(?:-\s+)*(?:\"[^\"]*\"|'[^']*'|[^\s\"'#][^\"'#]*?)
 _CODE_RE = re.compile(r"^(?P<head>\s*(?:-\s+)*(?:[\w\-]*_)?code\s*:\s*)[\"']?\d{3,}.*$")
 _URL_RE = re.compile(r"(?P<scheme>\b[a-z][a-z0-9+.\-]*://)[^\s/\"'<>]+@", re.IGNORECASE)
 _QUERY_RE = re.compile(r"(?P<head>[?&](?:auth|key|sig|signature|code|pass|pin)=)[^&\s\"']+", re.IGNORECASE)
+# Passwords given to a command: `curl -u me:pass`, `mosquitto_pub -P pass`.
+_OPTION_RE = re.compile(
+    r"(?P<head>\bcurl\b.*?\s(?:-u|--user)[\s=]*[\"']?[^\s:\"']+:"
+    r"|\bmosquitto_\w+\b.*?\s(?:-P|--pw)[\s=]*"
+    r"|\bsshpass\s+-p\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"
+)
 _SHAPES_RE = re.compile(
     r"\beyJ[\w\-]{8,}\.[\w\-]{8,}\.[\w\-]*"  # JWT, including HA long-lived tokens
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
@@ -101,6 +107,7 @@ def _redact_keys(line: str) -> tuple[str, str]:
 def _redact_shapes(line: str) -> str:
     line = _URL_RE.sub(lambda m: f"{m.group('scheme')}{MASK}@", line)
     line = _QUERY_RE.sub(lambda m: m.group("head") + MASK, line)
+    line = _OPTION_RE.sub(lambda m: m.group("head") + MASK, line)
     line = _SHAPES_RE.sub(MASK, line)
     return _CODE_RE.sub(lambda m: m.group("head") + MASK, line)
 
