@@ -156,3 +156,76 @@ def test_damaged_manifest_is_never_replaced(tmp_path):
     manifest.write_text("{")
     assert run_verify(tmp_path, "--record-missing") == verify.EXIT_ALTERED
     assert manifest.read_text() == "{"
+
+
+@pytest.mark.parametrize("text", [
+    "password: abc,SECRET",
+    "password: abc#SECRET",
+    "password: abc}SECRET",
+    "password: 'it''s, SECRET'",
+    "password: '*SECRET'",
+    'password: "&SECRET"',
+    "password: '{SECRET'",
+    "password: '[SECRET'",
+    "password: '!secret SECRET'",
+    "password: *SECRET",
+    "api_key:\n  SECRET",
+    "tokens:\n- SECRET\n- SECRET",
+    "tokens:\n  - SECRET\n  - abc:SECRET",
+    "password: | # comment\n  SECRET",
+    "password: >-\n  SECRET\n\n  SECRET",
+    'password: "abc\n  SECRET\n  SECRET"',
+    "password: abc\n  SECRET",
+    "- password: abc\n    SECRET",
+    "api_keys: [SECRET, SECRET]",
+    "api_keys: [a,\n  SECRET]",
+    "credentials: {user: a, value: SECRET}",
+    "mqtt: {user: a, password: SECRET, port: 1883}",
+    'mqtt: {"password": "a, SECRET", "user": "b"}',
+    "wifi: {password: SECRET}",
+    "pass: SECRET",
+    "pin: SECRET",
+    "auth_key: SECRET",
+    "mot_de_passe: SECRET",
+    "alarm_code: 4821SECRET",
+    "url: http://user:pa@SECRET@192.0.2.1/",
+    "ssid_pass: SECRET",
+    "url: http://SECRET@192.0.2.1/",
+    "url: http://192.0.2.1/?a=1&auth=SECRET",
+])
+def test_no_part_of_a_credential_is_shown(text):
+    shown = "\n".join(redact_lines(text.split("\n")))
+    assert "SECRET" not in shown and MASK in shown
+
+
+def test_what_surrounds_a_credential_stays_readable():
+    lines = [
+        "mqtt: {user: bob, password: x, port: 1883}",
+        "api_key:",
+        "  !secret my_key",
+        "token_helper:",
+        "  name: Kitchen",
+        "  icon: mdi:key",
+        "tokens:",
+        "- a",
+        "next: readable",
+        "bypass: true",
+        "author: someone",
+        "pinned: yes",
+        "password: a",
+        "",
+        "after: readable",
+    ]
+    shown = redact_lines(lines)
+    assert shown == [
+        f"mqtt: {{user: bob, password: {MASK}, port: 1883}}",
+        *lines[1:7], MASK, *lines[8:12], f"password: {MASK}", *lines[13:],
+    ]
+
+
+def test_audit_errors_never_quote_the_file(tmp_path):
+    from ha_state_archive.audit.include_resolver import load_document
+
+    file = tmp_path / "a.yaml"
+    file.write_text("password: *Sup3r\n")
+    assert "Sup3r" not in load_document(file).error

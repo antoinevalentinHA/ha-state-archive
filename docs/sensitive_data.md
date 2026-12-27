@@ -10,12 +10,16 @@ not, and what remains your responsibility.
 
 Whatever the options:
 
-- `secrets.yaml`, at any level;
-- `.storage/` (accounts, tokens, integration credentials), except
-  `core.entity_registry`;
+- `secrets.yaml` and files named like it (`secrets_old.yaml`,
+  `Secrets.yaml.bak`), at any level;
+- `.storage/` (accounts, tokens, integration credentials) and its copies, except
+  `.storage/core.entity_registry`;
 - `.cloud/`, databases, private keys, `.env` files;
 - the backup encryption key, which is never written, logged or passed to the
   audit and publication steps.
+
+File exclusions rely on names. The extraction log lists the YAML files left out
+because of them, so that a harmless `secrets_overview.yaml` can be renamed.
 
 ---
 

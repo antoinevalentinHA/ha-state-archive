@@ -18,6 +18,7 @@ Nothing outside the configuration directory is ever read.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,7 +139,11 @@ def load_document(path: Path) -> Document:
     except yaml.MarkedYAMLError as exc:
         mark = exc.problem_mark or exc.context_mark
         where = f"line {mark.line + 1}: " if mark else ""
-        return Document(path, None, error=f"{where}{exc.problem or 'invalid YAML'}")
+        # PyYAML may quote the file: `password: *Sup3r` is an undefined alias.
+        problem = re.sub(
+            r"\b(alias|anchor|tag|handle|directive|character)\b.*", r"\1", exc.problem or "invalid YAML"
+        )
+        return Document(path, None, error=f"{where}{problem}")
     except UnicodeDecodeError:
         return Document(path, None, error="not valid UTF-8")
     except (yaml.YAMLError, ValueError, RecursionError) as exc:
