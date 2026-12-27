@@ -40,6 +40,16 @@ Protected and critical artifacts are preserved by policy.
 Artifacts are ordered by the date **and time** of their name, so that the most
 recent version of a day is the one that is kept.
 
+Whatever the policy, the most recent version of the archive is never moved: it
+is the last known state of the installation.
+
+### Rules are compared like names
+
+Ingestion replaces spaces and punctuation by `_`. `protected_name_prefixes` and
+`critical_name_patterns` are compared the same way: `Before update` and
+`Before_update` are equivalent. `automatic_backup_prefixes` is compared as it is
+written. A rule that matches no version is reported.
+
 ### Validated policy
 
 An incomplete or mistyped policy stops the run before any move, and so does a

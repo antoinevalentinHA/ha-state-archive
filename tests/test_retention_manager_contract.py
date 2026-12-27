@@ -121,7 +121,12 @@ def test_r5_keep_daily_keeps_only_one_artifact_per_day(tmp_path, monkeypatch):
 def test_r6_artifact_outside_all_windows_is_candidate_delete(tmp_path, monkeypatch):
     monkeypatch.setattr(rm, "datetime", FrozenDateTime)
     artifact = _artifact(tmp_path, "2026-01-01_10-00_regular_snapshot_hash")
+    newest = _artifact(tmp_path, "2026-01-02_10-00_regular_snapshot_hash")
 
-    results = rm.classify_artifacts([artifact], _policy(retention={"keep_all_days": 1, "keep_daily_days": 2, "keep_weekly_days": 3}))
+    results = rm.classify_artifacts([artifact, newest], _policy(retention={"keep_all_days": 1, "keep_daily_days": 2, "keep_weekly_days": 3}))
 
-    assert results[0]["decision"] == rm.DECISION_CANDIDATE_DELETE
+    # The most recent version is kept, however old it is.
+    assert _decisions(results) == {
+        newest.name: rm.DECISION_KEEP_RECENT,
+        artifact.name: rm.DECISION_CANDIDATE_DELETE,
+    }

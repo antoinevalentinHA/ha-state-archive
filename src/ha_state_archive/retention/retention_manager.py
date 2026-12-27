@@ -32,7 +32,7 @@ EXIT_MOVE_ERROR = 2
 
 # Entries created by NAS systems and filesystems, never archived artifacts.
 _IGNORED_PREFIXES = (".", "@", "#")
-_IGNORED_NAMES = {"lost+found", "$RECYCLE.BIN", "System Volume Information"}
+_IGNORED_NAMES = {"_quarantine", "lost+found", "$RECYCLE.BIN", "System Volume Information"}
 
 DECISION_KEEP_MAJOR = "KEEP_MAJOR"
 DECISION_KEEP_CRITICAL = "KEEP_CRITICAL"
@@ -74,6 +74,8 @@ def validate_policy(policy: dict) -> list[str]:
         # An empty string matches every name.
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             errors.append(f"{key} must be a list of non-empty strings")
+        elif not all(_comparable(v).strip("_") for v in value):
+            errors.append(f"{key} must contain letters or digits")
     if not is_count(policy.get("automatic_backup_keep_count", 10)):
         errors.append("automatic_backup_keep_count must be a non-negative integer")
     retention = policy.get("retention")
@@ -156,6 +158,27 @@ def extract_date(path: Path) -> tuple[datetime, str]:
     return datetime.fromtimestamp(path.stat().st_mtime), "mtime"
 
 
+def _comparable(text: str) -> str:
+    """Ingestion replaces spaces and punctuation in names by `_`. Protection
+    rules are compared the same way, whichever way they are written."""
+    return re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9._-]", "_", text))
+
+
+def unused_rules(names: list[str], policy: dict) -> list[str]:
+    """Rules that match no version: possibly a typing mistake."""
+    checks = {
+        "protected_name_prefixes": is_protected_by_prefix,
+        "critical_name_patterns": is_critical_by_name,
+        "automatic_backup_prefixes": is_automatic_backup,
+    }
+    return [
+        f"{key}: {rule!r}"
+        for key, matches in checks.items()
+        for rule in policy.get(key, [])
+        if names and not any(matches(name, [rule]) for name in names)
+    ]
+
+
 def is_protected_by_prefix(name: str, prefixes: list[str]) -> bool:
     # When in doubt, protect: a version archived without identifier is also
     # compared with its whole label.
@@ -163,14 +186,16 @@ def is_protected_by_prefix(name: str, prefixes: list[str]) -> bool:
     labels = {extract_logical_name(name), match.group(1) if match else name}
 
     return any(
-        label.replace("_", " ").startswith(prefix) for label in labels for prefix in prefixes
+        _comparable(label).startswith(_comparable(prefix))
+        for label in labels
+        for prefix in prefixes
     )
 
 
 def is_critical_by_name(name: str, patterns: list[str]) -> bool:
-    lowered = name.lower()
+    lowered = _comparable(name).lower()
 
-    return any(pattern.lower() in lowered for pattern in patterns)
+    return any(_comparable(pattern).lower() in lowered for pattern in patterns)
 
 
 def is_automatic_backup(name: str, prefixes: list[str]) -> bool:
@@ -320,7 +345,16 @@ def classify_artifacts(artifacts: list[Path], policy: dict) -> list[dict]:
             }
         )
 
-    return sorted(results, key=lambda x: x["date"], reverse=True)
+    results.sort(key=lambda x: (x["date"], x["path"].name), reverse=True)
+
+    # Backups may have stopped months ago: whatever the policy, the last known
+    # state of the installation stays in the archive.
+    if results and results[0]["decision"] in (
+        DECISION_QUARANTINE_AUTOMATIC_OLD, DECISION_CANDIDATE_DELETE,
+    ):
+        results[0].update(decision=DECISION_KEEP_RECENT, reason="most_recent_version")
+
+    return results
 
 
 def quarantine_artifacts(
@@ -521,6 +555,9 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     results = classify_artifacts(artifacts, policy)
+
+    for rule in unused_rules([a.name for a in artifacts], policy):
+        print(f"[retention_manager] NOTE: rule matches no version: {rule}", file=sys.stderr)
 
     settings = {
         "quarantine_dir": quarantine_dir,

@@ -125,7 +125,7 @@ def test_quarantine_on_another_filesystem_is_a_verified_copy(archive, monkeypatc
     archive.add(EVENING)
     real = os.rename
     def rename(source, target):
-        if Path(source).name == MORNING:
+        if Path(source).name == MORNING and Path(target).parent != archive.root:
             raise OSError(errno.EXDEV, "cross-device")
         real(source, target)
     monkeypatch.setattr(files.os, "rename", rename)
@@ -250,3 +250,57 @@ def test_malformed_purge_policy_deletes_nothing(archive):
             "--quarantine", str(folder.parent), "--policy", str(policy),
             "--report", str(archive.report), "--apply"]) == 1
     assert folder.exists()
+
+
+def test_protection_rules_are_read_like_the_names(archive):
+    names = {"2020-01-01_10-00_Before_update_ab12", "2020-01-02_10-00_Home_Assistant_v3_ab12"}
+    for name in {*names, "2020-01-03_10-00_Other_ab12", EVENING}:
+        archive.add(name)
+    assert archive.retain(
+        "--apply", quarantine_candidate_delete=True,
+        critical_name_patterns=["Before update"], protected_name_prefixes=["Home_Assistant_v"]) == 0
+    assert archive.kept() == {*names, EVENING}
+
+
+def test_a_rule_that_matches_nothing_is_announced(archive, capsys):
+    archive.add(EVENING)
+    archive.retain(critical_name_patterns=["contrcat"])
+    assert "rule matches no version: critical_name_patterns: 'contrcat'" in capsys.readouterr().err
+
+
+def test_the_last_known_state_is_never_quarantined(archive):
+    archive.add("2020-01-01_10-00_Other_ab12")
+    last = archive.add("2020-02-01_10-00_Automatic_backup_ab12").name
+    assert archive.retain(
+        "--apply", quarantine_candidate_delete=True, automatic_backup_keep_count=0) == 0
+    assert archive.kept() == {last}
+
+
+def test_an_external_quarantine_leaves_the_internal_one_alone(archive):
+    inner = archive.root / "_quarantine" / "2020-01-01"
+    inner.mkdir(parents=True)
+    archive.add(EVENING)
+    assert archive.retain("--apply", quarantine_dir="../quarantine", quarantine_candidate_delete=True) == 0
+    assert inner.exists()
+
+
+def test_interrupted_cross_filesystem_move_leaves_no_truncated_version(archive, monkeypatch):
+    archive.add(MORNING)
+    archive.add(EVENING)
+    real = os.rename
+    def rename(source, target):
+        if Path(source).name == MORNING and Path(target).parent != archive.root:
+            raise OSError(errno.EXDEV, "cross-device")
+        real(source, target)
+    class Crash(BaseException):
+        pass
+    def crash(path, *_, **__):
+        (Path(path) / "configuration.yaml").unlink()
+        raise Crash
+    with monkeypatch.context() as patch:
+        patch.setattr(files.os, "rename", rename)
+        patch.setattr(files.shutil, "rmtree", crash)
+        with pytest.raises(Crash):
+            archive.retain("--apply")
+    assert [p.name for p in files.list_versions(archive.root)] == [EVENING]
+    assert next((archive.root / "_quarantine").glob(f"*/{MORNING}/configuration.yaml")).read_text() == MORNING
