@@ -14,7 +14,7 @@ Makes the project usable on any Home Assistant installation, reads current encry
 
 - Nothing changes in the set of archived files unless you choose a profile. If your configuration does not follow the `00_*` to `19_*` layout, use `--profile standard` (`HSA_PROFILE=standard`): until now only `configuration.yaml` and a few files were archived.
 - The audit sees more. A first run may report anomalies that already existed, and stop reporting others.
-- Exit codes are stricter: `ha-state-extract` returns `3` when a backup fails, `ha-state-retention` and `ha-state-purge` return `1` on an invalid configuration and `2` when an operation fails. They used to return `0`, or a traceback.
+- Exit codes are stricter: `ha-state-extract` returns `3` when the most recent backup fails, `4` when an older one does, `ha-state-retention` and `ha-state-purge` return `1` on an invalid configuration and `2` when an operation fails. They used to return `0`, or a traceback.
 - Retention and purge policies are validated. An incomplete policy that was tolerated is now refused, before any action.
 - Versions archived earlier have no manifest: `ha-state-verify --record-missing` records one.
 - Diff reports generated earlier may contain credentials: regenerate them with `--force`, or delete them.
@@ -47,7 +47,9 @@ Makes the project usable on any Home Assistant installation, reads current encry
 ### Fixed
 
 - `ingestion`: a file name could execute shell commands. No shell is used any more.
-- `ingestion`: `--force` deleted the existing version before extracting, and lost it on failure. It is now quarantined, after success.
+- `ingestion`: `--force` deleted the existing version before extracting, and lost it on failure. It is now quarantined with its manifest, after success. The archive holds a complete version at every step, even when the run is interrupted.
+- `ingestion`: files are flushed to disk before a version is presented as complete.
+- `ingestion`: two backups with the same name and minute, a dangling link, or a file name with an impossible date stopped the extraction.
 - `ingestion`: a truncated or corrupted backup could be reported as a success. The whole stream is verified.
 - `ingestion`: quarantined or purged versions were extracted again.
 - `ingestion`: a run interrupted before saving its state failed forever. Concurrent runs are refused.
@@ -56,10 +58,12 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `audit`: includes could read files outside the version.
 - `retention`: versions of the same day were not ordered by time, so that the most recent one could be quarantined and an older one kept.
 - `retention`: a protected version whose label is a single word was not recognised as protected.
+- `retention`: a protection rule written with spaces or underscores could silently match nothing.
+- `retention`: the most recent version could be quarantined when backups had stopped.
 - `retention`: an artifact could be nested into another one already in quarantine.
 - `purge`: `true` was accepted as a number of days, and a dated symbolic link redirected the deletion to another folder.
 - `retention`, `purge`: a report is written before acting. No trace, no action.
-- `mqtt`: a refused connection was reported as a timeout, and a publication could wait forever.
+- `mqtt`: a refused connection was reported as a timeout, and a silent broker blocked the pipeline forever.
 - `scripts`: missing executable permission, modules not found without installation, `@eaDir` audited as the latest version, verdict of an older version left in place after a failure.
 - `docs`: files that were not UTF-8, container tags written with a `v` prefix.
 

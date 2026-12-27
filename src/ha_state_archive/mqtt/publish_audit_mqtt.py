@@ -210,6 +210,17 @@ def build_error_payload(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def mqtt_close(client) -> None:
+    """Disconnect first: loop_stop() alone waits forever for a message that the
+    broker never acknowledged."""
+    try:
+        client.disconnect()
+    except Exception:
+        pass
+
+    client.loop_stop()
+
+
 def mqtt_connect(config: dict):
     answered = threading.Event()
     connect_result = {"rc": None}
@@ -231,22 +242,12 @@ def mqtt_connect(config: dict):
     client.loop_start()
 
     if not answered.wait(timeout=MQTT_CONNECT_TIMEOUT_SECONDS):
-        client.loop_stop()
-
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        mqtt_close(client)
 
         raise RuntimeError("MQTT connect timeout: CONNACK not received")
 
     if connect_result["rc"] != 0:
-        client.loop_stop()
-
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        mqtt_close(client)
 
         raise RuntimeError(f"MQTT connection refused: rc={connect_result['rc']}")
 
@@ -415,12 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             log_error(f"published on {args.topic} ({len(payload)} bytes)")
     finally:
-        client.loop_stop()
-
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        mqtt_close(client)
 
     return exit_code
 
