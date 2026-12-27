@@ -35,7 +35,7 @@ class Instance:
             path.write_text(config)
             args += ["--config", str(path)]
         code = audit_engine.main(args)
-        if code not in (0, 30):
+        if code not in (0, 30, 40):
             return code, set(), set(), {}, ""
         text = report.read_text()
         head, _, tail = text.partition("## Architectural Observations")
@@ -259,9 +259,29 @@ def test_unreadable_file_is_an_anomaly_and_never_quoted(ha):
 def test_missing_include_is_never_silent(ha):
     ha.write("configuration.yaml", "automation: !include automations.yaml\nlogger: !include logger.yaml\n")
     code, anomalies, _, verdict, text = ha.audit()
-    assert (code, anomalies) == (0, set())
+    # Nothing was found, but not everything was read: this proves nothing.
+    assert (code, anomalies) == (40, set())
+    assert verdict["verdict"] == "unknown"
     assert verdict["analysis_complete"] is False and verdict["coverage_problems"] == 1
+    assert (verdict["execution"], verdict["coverage"], verdict["integrity"]) == (
+        "succeeded", "partial", "undetermined")
     assert "integrity is high" not in text and "logger.yaml" in text
+
+
+def test_a_partial_audit_still_reports_what_it_found(ha):
+    ha.write("configuration.yaml", "automation: !include a.yaml\nscript: !include gone.yaml\n")
+    ha.write("a.yaml", "- id: '1'\n  entity_id: light.gone\n")
+    code, _, _, verdict, _ = ha.audit()
+    assert code == 30 and verdict["verdict"] == "critical"
+    assert (verdict["coverage"], verdict["integrity"]) == ("partial", "anomalies")
+
+
+def test_a_complete_audit_without_anomaly_is_sound(ha):
+    ha.write("configuration.yaml", "input_boolean:\n  holiday:\n")
+    ha.registry(("input_boolean.holiday", "input_boolean"))
+    code, _, _, verdict, _ = ha.audit()
+    assert code == 0 and verdict["verdict"] == "ok"
+    assert (verdict["coverage"], verdict["integrity"]) == ("complete", "sound")
 
 
 def test_empty_analysis_is_not_presented_as_a_success(ha):

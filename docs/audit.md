@@ -229,7 +229,8 @@ Verdict values:
 
 | Verdict | Condition |
 |---|---|
-| `ok` | Zero actionable anomalies |
+| `ok` | Zero actionable anomalies, and the analysis is complete |
+| `unknown` | Zero actionable anomalies, but the analysis is incomplete |
 | `critical` | At least one P0 anomaly |
 | `degraded` | Anomalies present, none at P0 |
 
@@ -244,6 +245,22 @@ The verdict JSON includes:
 - `anomaly_categories`
 - `report_path`
 - `analysis_complete`, `analysed_files`, `coverage_problems` (engine 1.2.0 and later)
+- `execution`, `coverage`, `integrity` (engine 1.2.0 and later), see below
+
+### Three separate questions
+
+| Field | Question | Values |
+|---|---|---|
+| `execution` | Did the audit run to its end? | `succeeded` |
+| `coverage` | Was everything it relies on read? | `complete`, `partial` |
+| `integrity` | What can be concluded? | `sound`, `anomalies`, `undetermined` |
+
+A partial audit that finds nothing proves nothing: `integrity` is
+`undetermined`, the verdict is `unknown` and the exit code `40`. Anomalies found
+by a partial audit are real: they are reported, but there may be others.
+
+When the audit fails, no verdict is written and `execution` is absent: the
+publisher sends an `error` verdict.
 
 ---
 
@@ -251,8 +268,9 @@ The verdict JSON includes:
 
 | Exit code | Meaning |
 |---:|---|
-| `0` | Audit completed successfully with no actionable anomalies |
+| `0` | Audit completed, everything was read, no actionable anomalies |
 | `30` | Audit completed with actionable anomalies detected |
+| `40` | Audit completed without finding anything, but a part of the configuration could not be read |
 | `1` | Input validation or configuration error |
 | `2` | Internal engine error |
 

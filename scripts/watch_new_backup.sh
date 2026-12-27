@@ -114,7 +114,9 @@ PIPELINE_RC=$?
 log "Pipeline finished with exit code $PIPELINE_RC"
 
 case "$PIPELINE_RC" in
-  0|30)
+  # 4: an older backup failed. 40: the audit could not conclude. In both cases
+  # this item is archived, and running again would change nothing.
+  0|4|30|40)
     echo "$LATEST" > "$LAST_FILE"
     log "Item marked as processed"
     ;;

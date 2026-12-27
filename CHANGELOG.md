@@ -15,6 +15,8 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - Nothing changes in the set of archived files unless you choose a profile. If your configuration does not follow the `00_*` to `19_*` layout, use `--profile standard` (`HSA_PROFILE=standard`): until now only `configuration.yaml` and a few files were archived.
 - The audit sees more. A first run may report anomalies that already existed, and stop reporting others.
 - Exit codes are stricter: `ha-state-extract` returns `3` when the most recent backup fails, `4` when an older one does, `ha-state-retention` and `ha-state-purge` return `1` on an invalid configuration and `2` when an operation fails. They used to return `0`, or a traceback.
+- An audit that could not read everything and found nothing now gives the verdict `unknown` and the exit code `40`, instead of `ok` and `0`.
+- `ha-state-retention` returns `3` when it set versions aside: nothing is moved because of a date taken from the filesystem or of a version that cannot be restored.
 - Retention and purge policies are validated. An incomplete policy that was tolerated is now refused, before any action.
 - Versions archived earlier have no manifest: `ha-state-verify --record-missing` records one.
 - Diff reports generated earlier may contain credentials: regenerate them with `--force`, or delete them.
@@ -25,6 +27,8 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `ingestion`: native decryption of SecureTar backups, including v3 (Home Assistant 2026.4 and later), with the `decrypt` extra. `hassio-tar` becomes optional. Unencrypted backups, `homeassistant.tar`, and archives with or without `./` prefix are supported.
 - `ingestion`: `--profile standard` for any configuration layout, `--scope` for a custom one. `secrets.yaml` and credential stores are excluded in every case. Files left out of the archive are reported.
 - `ingestion`: `--restore-missing`, `--stabilization-delay`, `--manifests-dir`, `--quarantine-dir`, `HASSIO_PASSWORD_FILE`, and a warning when clear-text credentials are archived.
+- `ingestion`: limits on the number and size of files and on the free space (`--max-files`, `--max-file-size`, `--max-total-size`), and a warning when a value of `secrets.yaml` is copied in an archived file.
+- `audit`: `execution`, `coverage` and `integrity` fields in the verdict.
 - `ha-state-verify`: integrity manifests and verification of archived versions.
 - `diff`: `--compare` for any two versions, without release tags.
 - `audit`: analysis coverage, in the report and in the verdict (`analysis_complete`, `analysed_files`, `coverage_problems`).
@@ -56,6 +60,7 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `audit`: YAML files with tags other than `!secret` were dropped silently. Unreadable files and an unusable audit configuration are now explicit.
 - `audit`: false `broken_reference` for `sun.sun`, `zone.home`, and entities declared without `unique_id`; references missed in multi-line templates, `states.domain.object`, and scenes; comments taken for references.
 - `audit`: includes could read files outside the version.
+- `retention`: an empty or incomplete version could push a sound one into quarantine.
 - `retention`: versions of the same day were not ordered by time, so that the most recent one could be quarantined and an older one kept.
 - `retention`: a protected version whose label is a single word was not recognised as protected.
 - `retention`: a protection rule written with spaces or underscores could silently match nothing.

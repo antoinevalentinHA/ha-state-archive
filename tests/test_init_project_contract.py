@@ -141,6 +141,7 @@ def test_I7_generated_configuration_is_usable(tmp_path):
     run_init(root, apply=True)
     for name in ("2026-05-14_02-30_Automatic_backup_a", "2026-05-15_02-30_Automatic_backup_b"):
         (root / "versions" / name).mkdir()
+        (root / "versions" / name / "configuration.yaml").write_text("homeassistant:\n")
     policy = root / RETENTION_POLICY
     policy.write_text(policy.read_text().replace("keep_count: 10", "keep_count: 1"))
 

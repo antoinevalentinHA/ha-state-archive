@@ -460,3 +460,54 @@ def test_adoption_records_the_scope_of_the_interrupted_run(site):
     site.state.unlink()
     assert site.run() == 0
     assert site.entry()["scope"] == "standard"
+
+
+# --- limits and copied secrets ----------------------------------------------
+
+@pytest.mark.parametrize("option, message", [
+    ("--max-files=1", "more than 1 files"),
+    ("--max-file-size=0", "exceeds 0 MiB"),
+    ("--max-total-size=0", "more than 0 MiB in total"),
+])
+def test_a_backup_beyond_the_limits_leaves_nothing_behind(site, capsys, option, message):
+    factory.make_backup(site.backups / "b.tar")
+    assert site.run(option) == extract.EXIT_BACKUP_FAILED
+    assert message in capsys.readouterr().out
+    assert site.names() == []
+    assert not any((site.root / "temp").iterdir())
+    # Not a permanent failure: wider limits accept the same backup.
+    assert site.run() == extract.EXIT_OK
+
+
+def test_a_gzip_bomb_is_stopped_before_it_is_written(site, monkeypatch):
+    bomb = {**factory.STANDARD_LAYOUT, "big.yaml": "#" * (3 * 1024 * 1024)}
+    backup = factory.make_backup(site.backups / "b.tar", bomb)
+    assert backup.stat().st_size < 100_000
+    written = []
+    real = extract._write_member
+    monkeypatch.setattr(extract, "_write_member", lambda inner, member, path: (
+        written.append(member.name), real(inner, member, path))[1])
+    assert site.run("--profile=standard", "--max-file-size=2") == extract.EXIT_BACKUP_FAILED
+    assert "data/big.yaml" not in written
+
+
+def test_the_volume_is_never_filled(site, monkeypatch, capsys):
+    factory.make_backup(site.backups / "b.tar")
+    usage = shutil.disk_usage(site.root)
+    monkeypatch.setattr(extract.shutil, "disk_usage", lambda _: usage._replace(free=1024))
+    assert site.run() == extract.EXIT_BACKUP_FAILED
+    assert "would remain on the volume" in capsys.readouterr().out
+
+
+def test_a_secret_copied_under_a_neutral_name_is_reported(site, capsys):
+    factory.make_backup(site.backups / "b.tar", {
+        **factory.STANDARD_LAYOUT,
+        "secrets.yaml": "a: 'Tr0ub4dor&3'\nhost: nas.example.org\nmail: me@example.org\nname: homeassistant\n",
+        "packages/x.yaml": "shell_command:\n  go: curl -u me:Tr0ub4dor&3 http://nas.example.org\n",
+        "packages/y.yaml": "homeassistant:\n  name: me@example.org nas.example.org\n",
+    })
+    assert site.run("--profile", "standard") == extract.EXIT_OK
+    output = capsys.readouterr().out
+    assert "1 archived file(s) contain a value of secrets.yaml" in output
+    assert "packages/x.yaml" in output and "Tr0ub4dor" not in output
+    assert "secrets.yaml" not in site.entry()["extracted_paths"]

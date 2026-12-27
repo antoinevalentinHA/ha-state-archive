@@ -103,6 +103,25 @@ files) are ignored.
 
 ---
 
+## Versions set aside
+
+A move never rests on uncertain information. These versions are kept, named on
+the error output and in the report, and do not count among the versions to keep:
+
+| Reason | Meaning |
+|---|---|
+| `unusable_version_kept` | No `configuration.yaml`, or files missing or cut short compared with the manifest (`--manifests-dir`) |
+| `uncertain_date_kept` | No date in the name. The date of the filesystem changes with every copy |
+
+Without this rule, an empty version would push a sound one into quarantine. The
+sizes of the files are compared, not their contents: that is the role of
+`ha-state-verify`.
+
+A backup that cannot be extracted does not block retention. Its version is
+missing, so an older one is kept in its place.
+
+---
+
 ## Reports
 
 With `--apply`, a first version of the report, listing the planned moves, is
@@ -127,6 +146,7 @@ Each run produces a Markdown report containing:
 | `0` | Completed successfully |
 | `1` | Invalid policy, missing archive root or unwritable report. Nothing was moved |
 | `2` | At least one move failed, see the report |
+| `3` | Completed, but some versions were set aside, see below |
 
 ---
 

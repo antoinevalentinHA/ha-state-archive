@@ -20,15 +20,17 @@ from pathlib import Path
 
 import yaml
 
-from ha_state_archive.common.files import atomic_write_text, move_to_quarantine
+from ha_state_archive.common.files import atomic_write_text, load_manifest, move_to_quarantine
 
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Exit codes. A move that failed must not look like a success to a scheduler.
 EXIT_OK = 0
 EXIT_INVALID = 1
 EXIT_MOVE_ERROR = 2
+# Done, but some versions were set aside: see the report.
+EXIT_SET_ASIDE = 3
 
 # Entries created by NAS systems and filesystems, never archived artifacts.
 _IGNORED_PREFIXES = (".", "@", "#")
@@ -42,6 +44,9 @@ DECISION_KEEP_RECENT = "KEEP_RECENT"
 DECISION_KEEP_DAILY = "KEEP_DAILY"
 DECISION_KEEP_WEEKLY = "KEEP_WEEKLY"
 DECISION_CANDIDATE_DELETE = "CANDIDATE_DELETE"
+
+
+SET_ASIDE_REASONS = ("uncertain_date_kept", "unusable_version_kept")
 
 
 class PolicyError(ValueError):
@@ -219,7 +224,30 @@ def scan_artifacts(root: Path) -> list[Path]:
     )
 
 
-def classify_artifacts(artifacts: list[Path], policy: dict) -> list[dict]:
+def is_usable(path: Path, manifests_dir: Path | None = None) -> bool:
+    """Whether a version can restore something.
+
+    It must hold a configuration.yaml and, when it has a manifest, the files of
+    the manifest with their size. Contents are checked by `ha-state-verify`.
+    """
+    try:
+        if not path.is_dir():
+            return path.stat().st_size > 0
+        if not (path / "configuration.yaml").stat().st_size:
+            return False
+        manifest = load_manifest(manifests_dir, path.name) if manifests_dir else None
+        return manifest is None or all(
+            (path / name).lstat().st_size == entry["size"]
+            for name, entry in manifest["files"].items()
+            if "size" in entry
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def classify_artifacts(
+    artifacts: list[Path], policy: dict, unusable: frozenset[Path] = frozenset()
+) -> list[dict]:
     now = datetime.now()
 
     protected_prefixes = policy.get("protected_name_prefixes", [])
@@ -264,7 +292,33 @@ def classify_artifacts(artifacts: list[Path], policy: dict) -> list[dict]:
             )
             continue
 
-        if is_automatic_backup(name, automatic_prefixes):
+        # A move must rest on established facts. A date read from the
+        # filesystem changes with every copy, and a version that restores
+        # nothing must not take the place of a sound one: both are kept,
+        # reported, and count for nothing.
+        automatic_name = is_automatic_backup(name, automatic_prefixes)
+        doubt = (
+            "unusable_version_kept" if artifact in unusable
+            else "uncertain_date_kept" if automatic_name and date_source != "name"
+            else None
+        )
+        if doubt:
+            protected.append(
+                {
+                    "path": artifact,
+                    "date": artifact_date,
+                    "date_source": date_source,
+                    "decision": (
+                        DECISION_KEEP_AUTOMATIC_RECENT
+                        if automatic_name
+                        else DECISION_KEEP_RECENT
+                    ),
+                    "reason": doubt,
+                }
+            )
+            continue
+
+        if automatic_name:
             automatic.append(
                 {
                     "path": artifact,
@@ -307,7 +361,10 @@ def classify_artifacts(artifacts: list[Path], policy: dict) -> list[dict]:
     daily_kept = set()
     weekly_kept = set()
 
-    temporal_candidates.sort(key=lambda x: x["date"], reverse=True)
+    # Dated versions first: an uncertain one never takes their daily slot.
+    temporal_candidates.sort(
+        key=lambda x: (x["date_source"] == "name", x["date"]), reverse=True
+    )
 
     for item in temporal_candidates:
         age = now - item["date"]
@@ -349,10 +406,11 @@ def classify_artifacts(artifacts: list[Path], policy: dict) -> list[dict]:
 
     # Backups may have stopped months ago: whatever the policy, the last known
     # state of the installation stays in the archive.
-    if results and results[0]["decision"] in (
+    sound = [item for item in results if item["reason"] not in SET_ASIDE_REASONS]
+    if sound and sound[0]["decision"] in (
         DECISION_QUARANTINE_AUTOMATIC_OLD, DECISION_CANDIDATE_DELETE,
     ):
-        results[0].update(decision=DECISION_KEEP_RECENT, reason="most_recent_version")
+        sound[0].update(decision=DECISION_KEEP_RECENT, reason="most_recent_version")
 
     return results
 
@@ -380,6 +438,10 @@ def quarantine_artifacts(
         decision = item["decision"]
 
         if decision not in eligible_decisions:
+            continue
+
+        if item["date_source"] != "name":
+            item["reason"] = "uncertain_date_kept"
             continue
 
         if decision == DECISION_QUARANTINE_AUTOMATIC_OLD and quarantine_only_automatic is not True:
@@ -513,6 +575,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     parser.add_argument(
+        "--manifests-dir",
+        default=None,
+        help="Integrity manifests, to set incomplete versions aside.",
+    )
+
+    parser.add_argument(
         "--apply",
         action="store_true",
         help="Apply quarantine moves. Without this flag, strict dry-run mode is used.",
@@ -554,7 +622,9 @@ def main(argv: list[str] | None = None) -> int:
         if a.resolve() != quarantine_dir.resolve()
     ]
 
-    results = classify_artifacts(artifacts, policy)
+    manifests_dir = Path(args.manifests_dir) if args.manifests_dir else None
+    unusable = frozenset(a for a in artifacts if not is_usable(a, manifests_dir))
+    results = classify_artifacts(artifacts, policy, unusable)
 
     for rule in unused_rules([a.name for a in artifacts], policy):
         print(f"[retention_manager] NOTE: rule matches no version: {rule}", file=sys.stderr)
@@ -583,7 +653,15 @@ def main(argv: list[str] | None = None) -> int:
             f"[retention_manager] ERROR: {item['path'].name}: {item['move_error']}",
             file=sys.stderr,
         )
-    return EXIT_MOVE_ERROR if errors else EXIT_OK
+    set_aside = [item for item in results if item["reason"] in SET_ASIDE_REASONS]
+    for item in set_aside:
+        print(
+            f"[retention_manager] WARNING: {item['path'].name}: {item['reason']}",
+            file=sys.stderr,
+        )
+    if errors:
+        return EXIT_MOVE_ERROR
+    return EXIT_SET_ASIDE if set_aside else EXIT_OK
 
 
 if __name__ == "__main__":

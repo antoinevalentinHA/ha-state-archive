@@ -76,6 +76,11 @@ Published since engine 1.2.0. Consumers must accept their absence.
 | `analysis_complete` | boolean | `false` when a part of the configuration could not be read |
 | `analysed_files` | integer | Number of YAML files read |
 | `coverage_problems` | integer | Files or directories that could not be read |
+| `execution` | string | `succeeded` when the audit ran to its end |
+| `coverage` | string | `complete` or `partial` |
+| `integrity` | string | `sound`, `anomalies` or `undetermined` |
+
+`integrity` is `sound` only after a complete audit. See `docs/audit.md`.
 
 ---
 
@@ -83,11 +88,11 @@ Published since engine 1.2.0. Consumers must accept their absence.
 
 | Verdict | Meaning |
 |---|---|
-| `ok` | Audit completed successfully with no anomaly |
+| `ok` | Audit completed, everything was read, no anomaly |
 | `degraded` | Audit completed with non-critical anomalies |
 | `critical` | Audit completed with critical anomalies |
 | `error` | Audit execution or verdict publication failed |
-| `unknown` | No reliable verdict is available |
+| `unknown` | No reliable verdict is available: nothing was found, but a part of the configuration could not be read |
 
 ---
 

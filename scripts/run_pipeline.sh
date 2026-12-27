@@ -51,7 +51,7 @@ set -eu
 #   HSA_PYTHON            Python interpreter. Default: python3
 #
 # Exit codes: 0 audit without anomaly, 4 the same but an older backup could not
-# be extracted, 30 actionable anomalies, 31 audit
+# be extracted, 30 actionable anomalies, 40 audit that could not conclude, 31 audit
 # failure, 75 another extraction is running, other values: extraction or
 # configuration failure.
 # ---------------------------------------------------------------------------
@@ -226,6 +226,10 @@ case "$AUDIT_RC" in
   30)
     log "Pipeline alert: actionable anomaly detected"
     finish 30
+    ;;
+  40)
+    log "Audit verdict: UNKNOWN, the configuration could not be read entirely (see the report)"
+    finish 40
     ;;
   *)
     log "Pipeline abort: unexpected audit exit code ($AUDIT_RC)"

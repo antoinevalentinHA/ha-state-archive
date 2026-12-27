@@ -86,6 +86,15 @@ def test_backup_to_verdict(nas):
     assert (nas.base / "state/manifests" / f"{VERSION}.json").is_file()
 
 
+def test_a_partial_audit_never_announces_ok(nas):
+    factory.make_backup(nas.backups / "b.tar", {
+        "configuration.yaml": "automation: !include gone.yaml\n",
+        ".storage/core.entity_registry": factory.STANDARD_LAYOUT[".storage/core.entity_registry"]})
+    assert nas.run() == 40
+    payload = nas.published()[1]
+    assert payload["verdict"] == "unknown" and payload["integrity"] == "undetermined"
+
+
 def test_backup_key_is_not_given_to_later_steps(nas):
     factory.make_backup(nas.backups / "b.tar")
     nas.run()

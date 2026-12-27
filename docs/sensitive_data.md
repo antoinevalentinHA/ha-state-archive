@@ -29,6 +29,11 @@ because of them, so that a harmless `secrets_overview.yaml` can be renamed.
   password outside `secrets.yaml` is archived as it is. The extraction log says
   how many were found and in which files, never their value. Move them to
   `secrets.yaml`, then change them: earlier versions still contain them.
+- **Copies of the values of `secrets.yaml`**, for example in a command line. The
+  log names the files that hold one, whatever the key. Values shorter than 8
+  characters, plain words, addresses and host names are not searched, and
+  neither are encoded forms (`base64`, `%40`). `secrets.yaml` is read in memory
+  for this and is not written anywhere.
 - **Personal information**: entity names, zones, coordinates, addresses, names.
 - **The entity registry**: every entity of the instance, and device identifiers.
 

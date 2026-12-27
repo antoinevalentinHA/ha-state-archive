@@ -70,6 +70,50 @@ EVENING = "2026-05-14_22-30_Automatic_backup_bbbb"
 
 # --- retention -------------------------------------------------------------
 
+OLDER = "2026-05-13_04-45_Automatic_backup_cccc"
+
+
+@pytest.mark.parametrize("damage", ["empty", "missing", "truncated"])
+def test_an_unusable_version_never_pushes_a_sound_one_out(archive, damage, capsys):
+    archive.add(OLDER)
+    broken = archive.add(EVENING)
+    extra = []
+    if damage == "truncated":
+        (broken / "lights.yaml").write_text("complete")
+        manifests = archive.base / "manifests"
+        files.write_manifest(manifests, EVENING, files.index_tree(broken))
+        (broken / "lights.yaml").write_text("cut")
+        extra = ["--manifests-dir", str(manifests)]
+    else:
+        (broken / "configuration.yaml").write_text("")
+        if damage == "missing":
+            (broken / "configuration.yaml").unlink()
+    code = archive.retain("--apply", *extra, automatic_backup_keep_count=1)
+    assert code == retention_manager.EXIT_SET_ASIDE
+    assert archive.kept() == {OLDER, EVENING}
+    assert "unusable_version_kept" in archive.report.read_text()
+    assert EVENING in capsys.readouterr().err
+
+
+def test_a_filesystem_date_never_moves_anything(archive):
+    undated = [archive.add("Automatic_backup_undated"), archive.add("holiday")]
+    for path in undated:
+        os.utime(path, (0, 0))
+    archive.add(MORNING)
+    archive.add(EVENING)
+    code = archive.retain("--apply", automatic_backup_keep_count=1,
+                          quarantine_candidate_delete=True)
+    assert code == retention_manager.EXIT_SET_ASIDE
+    assert archive.quarantined() == {MORNING}
+
+
+def test_the_most_recent_sound_version_always_stays(archive):
+    archive.add(OLDER)
+    (archive.add(EVENING) / "configuration.yaml").unlink()
+    archive.retain("--apply", automatic_backup_keep_count=0)
+    assert archive.kept() == {OLDER, EVENING}
+
+
 def test_the_newest_backup_of_the_day_is_kept(archive):
     archive.add(MORNING)
     archive.add(EVENING)

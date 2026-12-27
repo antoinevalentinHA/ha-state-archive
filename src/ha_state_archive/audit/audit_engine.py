@@ -160,6 +160,18 @@ class AuditResult:
     def analysed_anything(self) -> bool:
         return bool(self.stats.get("declared_high_unique") or self.stats.get("references_static"))
 
+    @property
+    def coverage(self) -> str:
+        """Whether everything the audit relies on was read."""
+        return "complete" if self.analysis_complete else "partial"
+
+    @property
+    def integrity(self) -> str:
+        """What can be concluded. Only a complete audit proves anything sound."""
+        if self.anomalies:
+            return "anomalies"
+        return "sound" if self.coverage == "complete" else "undetermined"
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -666,7 +678,8 @@ def _write_verdict_json(
 
     Schema is governed by the MQTT supervision contract (docs/mqtt.md).
     The eight keys required by the payload contract v1.0.0 are always present;
-    analysis_complete, analysed_files and coverage_problems are additive.
+    analysis_complete, analysed_files, coverage_problems, execution, coverage and
+    integrity are additive.
 
     The audited_version is derived from the ha_root directory name,
     which follows the versioned directory naming convention of the ingestion
@@ -676,7 +689,9 @@ def _write_verdict_json(
 
     p0_count = sum(1 for a in audit.anomalies if a.severity == "P0")
 
-    if len(audit.anomalies) == 0:
+    if audit.integrity == "undetermined":
+        verdict = "unknown"
+    elif len(audit.anomalies) == 0:
         verdict = "ok"
     elif p0_count > 0:
         verdict = "critical"
@@ -698,6 +713,9 @@ def _write_verdict_json(
         "analysis_complete": audit.analysis_complete,
         "analysed_files": audit.stats.get("files_analysed", 0),
         "coverage_problems": len(audit.coverage_problems),
+        "execution": "succeeded",
+        "coverage": audit.coverage,
+        "integrity": audit.integrity,
     }
 
     atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
@@ -980,8 +998,11 @@ def main(argv: list[str] | None = None) -> int:
 
         # 0  = OK: no actionable anomalies detected.
         # 30 = ALERT: at least one actionable anomaly found (P0-P3).
-        exit_code = 30 if len(audit.anomalies) > 0 else 0
-        verdict = "ALERT" if exit_code == 30 else "OK"
+        # 40 = UNKNOWN: nothing found, but not everything could be read. This is
+        #      not a proof of integrity and must not look like one.
+        exit_code, verdict = {
+            "anomalies": (30, "ALERT"), "sound": (0, "OK"), "undetermined": (40, "UNKNOWN"),
+        }[audit.integrity]
 
         print(
             f"audit_engine {__version__} [{verdict}] — "

@@ -44,4 +44,6 @@ template:
       - name: "HA archive problem"
         unique_id: ha_state_archive_problem
         device_class: problem
-        state: "{{ states('sensor.ha_archive_verdict') in ('critical', 'error') }}"
+        # `unknown` is a verdict of the audit: it could not read everything, so
+        # it proves nothing. Home Assistant also uses it before the first message.
+        state: "{{ states('sensor.ha_archive_verdict') in ('critical', 'error', 'unknown') }}"

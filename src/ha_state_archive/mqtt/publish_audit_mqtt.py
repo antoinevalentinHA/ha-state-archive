@@ -30,7 +30,8 @@ STRICT_FRESHNESS_SECONDS = 5 * 60
 MQTT_KEEPALIVE_SECONDS = 30
 MQTT_CONNECT_TIMEOUT_SECONDS = 10
 MQTT_PUBLISH_TIMEOUT_SECONDS = 10
-VALID_AUDIT_RETURN_CODES = (0, 30)
+# 40: the audit ran, but could not conclude. The verdict is `unknown`.
+VALID_AUDIT_RETURN_CODES = (0, 30, 40)
 
 
 def log_error(message: str) -> None:
@@ -332,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--audit-rc",
         type=int,
-        help="Audit command return code. Expected values: 0 or 30.",
+        help="Audit command return code. Expected values: 0, 30 or 40.",
     )
     parser.add_argument(
         "--error-reason",

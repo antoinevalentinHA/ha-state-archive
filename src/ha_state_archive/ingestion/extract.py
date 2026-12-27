@@ -33,6 +33,7 @@ import sys
 import tarfile
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from ha_state_archive.common.files import (
@@ -45,7 +46,7 @@ from ha_state_archive.common.files import (
     sha256_file,
     write_manifest,
 )
-from ha_state_archive.common.redaction import count_inline_credentials
+from ha_state_archive.common.redaction import count_inline_credentials, secret_values
 from ha_state_archive.ingestion.backup_reader import (
     normalize_member_name,
     open_config_tar,
@@ -67,6 +68,33 @@ _REQUIRED_FILE = "configuration.yaml"
 _DATA_PREFIX = "data/"
 _SAMPLE_SIZE = 20
 _REPLACED_PREFIX = ".replaced-"
+_SECRETS_FILES = ("secrets.yaml", "secrets.yml")
+_MIB = 1024 * 1024
+# Never fill the volume that also holds the backups and the archive.
+_DISK_RESERVE = 256 * _MIB
+
+
+@dataclass(frozen=True)
+class Limits:
+    """What one backup may write. Far above any real configuration: exceeding
+    them means a damaged or hostile backup, or a scope that is too wide."""
+
+    max_files: int = 200_000
+    max_file_size: int = 256 * _MIB
+    max_total_size: int = 4096 * _MIB
+
+    def check(self, name: str, size: int, count: int, total: int, directory: Path) -> None:
+        reason = ""
+        if count >= self.max_files:
+            reason = f"more than {self.max_files} files (--max-files)"
+        elif size > self.max_file_size:
+            reason = f"{name} exceeds {self.max_file_size // _MIB} MiB (--max-file-size)"
+        elif total + size > self.max_total_size:
+            reason = f"more than {self.max_total_size // _MIB} MiB in total (--max-total-size)"
+        elif shutil.disk_usage(directory).free - size < _DISK_RESERVE:
+            reason = f"less than {_DISK_RESERVE // _MIB} MiB would remain on the volume"
+        if reason:
+            raise RuntimeError(f"Extraction refused: {reason}.")
 
 EXIT_OK = 0
 EXIT_FATAL = 1
@@ -362,13 +390,16 @@ def _write_member(inner: tarfile.TarFile, member: tarfile.TarInfo, path: Path) -
 
 
 def _extract_to_staging(
-    backup: Path, staging: Path, hassio_tar: Path | None, scope: Scope
+    backup: Path, staging: Path, hassio_tar: Path | None, scope: Scope, limits: Limits
 ) -> tuple[dict[str, dict], list[str], list[str]]:
     """Fill `staging`. Returns (files, out-of-scope YAML files, skipped links)."""
     files: dict[str, dict] = {}
     out_of_scope: list[str] = []
     skipped: list[str] = []
     denied: list[str] = []
+    secrets: set[str] = set()
+    total = 0
+    directories = 0
 
     with open_config_tar(backup, hassio_tar) as inner:
         for member in inner:
@@ -387,6 +418,12 @@ def _extract_to_staging(
                 scope.keeps_directory(relative) if member.isdir() else scope.selects(relative)
             )
             if not selected:
+                if member.isreg() and parts and parts[-1].lower() in _SECRETS_FILES \
+                        and member.size <= _MIB:
+                    # Read in memory only, to find copies of these values below.
+                    handle = inner.extractfile(member)
+                    assert handle is not None
+                    secrets |= secret_values(handle.read().decode("utf-8", "replace"))
                 if (
                     member.isreg()
                     and scope is not STANDARD
@@ -398,7 +435,7 @@ def _extract_to_staging(
                     member.isreg()
                     and relative.endswith((".yaml", ".yml"))
                     and is_denied(relative)
-                    and parts[-1] not in ("secrets.yaml", "secrets.yml")
+                    and parts[-1] not in _SECRETS_FILES
                 ):
                     denied.append(relative)
                 continue
@@ -406,14 +443,19 @@ def _extract_to_staging(
                 raise RuntimeError(f"Extraction refused: unsafe path in backup: {member.name!r}")
             path = staging.joinpath(*parts)
             if member.isdir():
+                directories += 1
+                limits.check(relative, 0, len(files) + directories, total, staging)
                 path.mkdir(parents=True, exist_ok=True)
             elif member.isreg():
+                limits.check(relative, member.size, len(files) + directories, total, staging)
                 files["/".join(parts)] = _write_member(inner, member, path)
+                total += member.size
             else:
                 # Links and devices could point outside the version.
                 skipped.append(relative)
     if denied:
         _log(f"Not archived, named like credentials: {', '.join(sorted(denied)[:5])}")
+    _report_copied_secrets(staging, files, secrets)
     return files, out_of_scope, skipped
 
 
@@ -444,6 +486,23 @@ def _report_inline_credentials(staging: Path, files: dict[str, dict]) -> None:
         _log(
             f"WARNING: {sum(hits.values())} credential-like value(s) stored in clear text "
             f"in {len(hits)} archived file(s) (move them to secrets.yaml): {sample}"
+        )
+
+
+def _report_copied_secrets(staging: Path, files: dict[str, dict], secrets: set[str]) -> None:
+    """Values of secrets.yaml found in archived files, whatever the key that
+    holds them. This is what a search by key name cannot see."""
+    if not secrets:
+        return
+    known = re.compile(b"|".join(re.escape(s.encode()) for s in sorted(secrets)))
+    hits = [
+        name for name in files
+        if files[name]["size"] <= 16 * _MIB and known.search((staging / name).read_bytes())
+    ]
+    if hits:
+        _log(
+            f"WARNING: {len(hits)} archived file(s) contain a value of secrets.yaml in clear "
+            f"text (use !secret, then change it): {', '.join(sorted(hits)[:5])}"
         )
 
 
@@ -526,6 +585,7 @@ def _extract_backup(
     scope: Scope = NUMBERED,
     manifests_dir: Path,
     quarantine_dir: Path,
+    limits: Limits = Limits(),
 ) -> ExtractionResult:
     if os.path.lexists(target) and not force:
         # A run interrupted between the commit and the state update leaves a
@@ -560,7 +620,9 @@ def _extract_backup(
     try:
         _log(f"Extracting: {backup.name} -> {staging.name}")
         before = backup.stat()
-        files, out_of_scope, skipped = _extract_to_staging(backup, staging, hassio_tar, scope)
+        files, out_of_scope, skipped = _extract_to_staging(
+            backup, staging, hassio_tar, scope, limits
+        )
         after = backup.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise RuntimeError("Backup changed during extraction, it will be retried.")
@@ -679,6 +741,7 @@ def _process(
     quarantine_dir: Path | None = None,
     restore_missing: bool = False,
     stabilization_delay: int = 0,
+    limits: Limits = Limits(),
 ) -> tuple[int, int, bool]:
     """Returns (processed, failed, whether the most recent backup failed)."""
     _check_prerequisites(backup_dir, hassio_tar)
@@ -765,6 +828,7 @@ def _process(
                 scope=scope,
                 manifests_dir=manifests_dir,
                 quarantine_dir=quarantine_dir,
+                limits=limits,
             )
             state[backup.name] = _state_entry(
                 backup=backup,
@@ -923,6 +987,14 @@ def main(argv: list[str] | None = None) -> int:
         metavar="SECONDS",
         help="Postpone backups whose size or date changes during this delay. Default: 0.",
     )
+    for option, default, text in (
+        ("--max-files", Limits.max_files, "Files and directories one backup may create."),
+        ("--max-file-size", Limits.max_file_size // _MIB, "Largest archived file, in MiB."),
+        ("--max-total-size", Limits.max_total_size // _MIB, "Largest version, in MiB."),
+    ):
+        parser.add_argument(
+            option, type=int, default=default, metavar="N", help=f"{text} Default: {default}."
+        )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -965,6 +1037,9 @@ def main(argv: list[str] | None = None) -> int:
                 quarantine_dir=Path(args.quarantine_dir) if args.quarantine_dir else None,
                 restore_missing=args.restore_missing,
                 stabilization_delay=args.stabilization_delay,
+                limits=Limits(
+                    args.max_files, args.max_file_size * _MIB, args.max_total_size * _MIB
+                ),
             )
     except BusyError as exc:
         _log(f"Nothing done: {exc}")

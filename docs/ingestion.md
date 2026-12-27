@@ -252,6 +252,23 @@ ha-state-extract \
 
 ---
 
+## Limits
+
+One backup cannot fill the volume. The extraction stops, and nothing is kept in
+the archive, when it would exceed one of these limits:
+
+| Option | Default |
+|---|---|
+| `--max-files` | 200000 files and directories |
+| `--max-file-size` | 256 MiB |
+| `--max-total-size` | 4096 MiB |
+| none | 256 MiB must remain free on the volume |
+
+They are far above a real configuration. A backup refused for this reason is
+accepted by a later run with wider limits.
+
+---
+
 ## Exit codes
 
 | Exit code | Meaning |

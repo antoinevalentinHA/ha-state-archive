@@ -155,6 +155,27 @@ def redact_lines(lines: list[str]) -> list[str]:
     return out
 
 
+_SECRET_LINE_RE = re.compile(r"^[\w.\- ]+:\s*(?P<value>\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|[^#]*?)\s*(?:\s#.*)?$")
+
+
+def secret_values(text: str) -> set[str]:
+    """Values of a secrets.yaml worth looking for elsewhere: long enough, and
+    not an ordinary word, a number, an address or a host name."""
+    values = set()
+    for line in text.splitlines():
+        match = _SECRET_LINE_RE.match(line)
+        value = match.group("value").strip("\"'") if match else ""
+        if (
+            len(value) >= 8
+            and re.search(r"[A-Za-z]", value)
+            and re.search(r"[^A-Za-z_\- ]", value)
+            and not re.fullmatch(r"(?:https?://)?[\w\-]+(?:\.[\w\-]+)+(?::\d+)?/?", value)
+            and not re.fullmatch(r"[^@\s]+@[\w.\-]+", value)
+        ):
+            values.add(value)
+    return values
+
+
 def count_inline_credentials(text: str) -> int:
     lines = text.splitlines()
     return sum(1 for a, b in zip(lines, redact_lines(lines)) if a != b)
