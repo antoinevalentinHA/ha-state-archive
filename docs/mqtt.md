@@ -40,7 +40,7 @@ Example payload:
 ```json
 {
   "contract_version": "1.0.0",
-  "engine_version": "1.1.1",
+  "engine_version": "1.2.1",
   "published_at": "2026-01-01T00:00:00Z",
   "audited_version": "2026-01-01_00-00_HomeAssistant",
   "verdict": "ok",
@@ -67,15 +67,33 @@ Example payload:
 
 ---
 
+## Additional fields
+
+Published since engine 1.2.0. Consumers must accept their absence.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `analysis_complete` | boolean | `false` when a part of the configuration could not be read |
+| `analysed_files` | integer | Number of YAML files read |
+| `coverage_problems` | integer | Files or directories that could not be read |
+| `execution` | string | `succeeded` when the audit ran to its end |
+| `coverage` | string | `complete` or `partial` |
+| `integrity` | string | `sound`, `anomalies` or `undetermined` |
+| `other_unresolved_includes` | list of strings | Missing includes of integrations this audit does not analyse, `logger` for example. They do not change the verdict |
+
+`integrity` is `sound` only after a complete audit. See `docs/audit.md`.
+
+---
+
 ## Verdict values
 
 | Verdict | Meaning |
 |---|---|
-| `ok` | Audit completed successfully with no anomaly |
+| `ok` | Audit completed, everything was read, no anomaly |
 | `degraded` | Audit completed with non-critical anomalies |
 | `critical` | Audit completed with critical anomalies |
 | `error` | Audit execution or verdict publication failed |
-| `unknown` | No reliable verdict is available |
+| `unknown` | No reliable verdict is available: nothing was found, but a part of the configuration could not be read |
 
 ---
 
@@ -104,8 +122,21 @@ MQTT_PASSWORD="password"
 The env file parser is intentionally strict:
 - uppercase keys only;
 - quoted values only;
-- unknown lines are ignored;
+- unknown lines are ignored, with a warning giving their number but not their content;
 - missing required keys make the publisher fail with exit code `2`.
+
+---
+
+Two optional keys enable an encrypted connection, usually on port 8883:
+
+```text
+MQTT_TLS="true"
+MQTT_CA_FILE="/path/to/ca.pem"
+```
+
+Without `MQTT_TLS="true"`, credentials travel in clear text: use a trusted
+network and a dedicated broker account. Without `MQTT_CA_FILE`, the system
+certificate authorities are used.
 
 ---
 
@@ -210,8 +241,22 @@ Example:
 |---|---|
 | `verdict_json_missing` | Verdict JSON file is missing |
 | `verdict_json_malformed` | Verdict JSON is invalid or incomplete |
-| `verdict_json_stale` | Verdict JSON is too old in strict freshness mode |
+| `verdict_json_stale` | Verdict JSON is too old in strict freshness mode, or belongs to another run |
 | `audit_engine_unexpected_exit_code` | Audit command returned an unexpected exit code |
+| `extraction_failed` | The pipeline could not extract the backup, no audit was run |
+| `no_version_available` | The most recent backup has no version to audit, or there is no backup |
+
+The last two are sent by the pipeline with `--error-reason`, instead of
+`--verdict-json` and `--audit-rc`. Messages are retained by the broker: without
+them, the verdict of an older version would hide a broken pipeline.
+
+---
+
+## Home Assistant
+
+`examples/home_assistant_sensors.example.yaml` is a ready-to-use package. It also
+watches the age of the last message, the only sign of a pipeline that no longer
+runs.
 
 ---
 

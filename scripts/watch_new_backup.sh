@@ -1,16 +1,33 @@
 #!/bin/bash
 
+# ---------------------------------------------------------------------------
+# ha-state-archive — watcher
+#
+# Starts the pipeline when something new and stable is available:
+#   - a backup in HSA_BACKUP_DIR, when this variable is set;
+#   - otherwise a version in HSA_VERSIONS_DIR, for installations where another
+#     tool performs the extraction and HSA_PIPELINE_SCRIPT only audits.
+#
+# Only names, sizes and dates are observed: the watcher needs no secret (I-2).
+# ---------------------------------------------------------------------------
+
 set -u
 
 BASE_DIR="${HSA_BASE_DIR:-/opt/ha-state-archive}"
+BACKUP_DIR="${HSA_BACKUP_DIR:-}"
 VERSIONS_DIR="${HSA_VERSIONS_DIR:-$BASE_DIR/versions}"
 RUNTIME_DIR="${HSA_RUNTIME_DIR:-$BASE_DIR/runtime}"
 PIPELINE_SCRIPT="${HSA_PIPELINE_SCRIPT:-$BASE_DIR/scripts/run_pipeline.sh}"
 STABILIZATION_DELAY="${HSA_STABILIZATION_DELAY:-60}"
 
 LOCK_FILE="$RUNTIME_DIR/watch_new_backup.lock"
-LAST_FILE="$RUNTIME_DIR/last_processed_version.txt"
 LOG_FILE="$RUNTIME_DIR/watch_new_backup.log"
+
+if [ -n "$BACKUP_DIR" ]; then
+  LAST_FILE="$RUNTIME_DIR/last_processed_backup.txt"
+else
+  LAST_FILE="$RUNTIME_DIR/last_processed_version.txt"
+fi
 
 mkdir -p "$RUNTIME_DIR"
 
@@ -21,6 +38,26 @@ log() {
 fail() {
   log "ERROR: $*"
   exit 1
+}
+
+# Identity of the most recent item: any later change makes it new again.
+latest_item() {
+  if [ -n "$BACKUP_DIR" ]; then
+    find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.tar' \
+      -printf '%T@ %s %f\n' | LC_ALL=C sort -n | tail -1
+  else
+    find "$VERSIONS_DIR" -mindepth 1 -maxdepth 1 -type d \
+      -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*' \
+      -printf '%f\n' | LC_ALL=C sort | tail -1
+  fi
+}
+
+stability_marker() {
+  if [ -n "$BACKUP_DIR" ]; then
+    latest_item
+  else
+    du -s "$VERSIONS_DIR/$LATEST" | awk '{print $1}'
+  fi
 }
 
 if [ -f "$LOCK_FILE" ]; then
@@ -39,20 +76,11 @@ trap 'rm -f "$LOCK_FILE"' EXIT
 
 echo $$ > "$LOCK_FILE"
 
-LATEST_VERSION="$(
-  find "$VERSIONS_DIR" \
-    -mindepth 1 \
-    -maxdepth 1 \
-    -type d \
-    ! -name '_quarantine' \
-    -printf '%f\n' \
-  | sort \
-  | tail -1
-)"
+LATEST="$(latest_item)"
 
-[ -n "$LATEST_VERSION" ] || fail "No version detected"
+[ -n "$LATEST" ] || fail "Nothing to process in ${BACKUP_DIR:-$VERSIONS_DIR}"
 
-log "Latest version detected: $LATEST_VERSION"
+log "Latest item detected: $LATEST"
 
 LAST_PROCESSED=""
 
@@ -60,36 +88,40 @@ if [ -f "$LAST_FILE" ]; then
   LAST_PROCESSED="$(cat "$LAST_FILE")"
 fi
 
-if [ "$LATEST_VERSION" = "$LAST_PROCESSED" ]; then
-  log "No new version"
+if [ "$LATEST" = "$LAST_PROCESSED" ]; then
+  log "Nothing new"
   exit 0
 fi
 
-VERSION_PATH="$VERSIONS_DIR/$LATEST_VERSION"
-
-SIZE_1="$(du -s "$VERSION_PATH" | awk '{print $1}')"
+MARKER_1="$(stability_marker)"
 
 sleep "$STABILIZATION_DELAY"
 
-SIZE_2="$(du -s "$VERSION_PATH" | awk '{print $1}')"
+MARKER_2="$(stability_marker)"
 
-if [ "$SIZE_1" != "$SIZE_2" ]; then
-  log "Version still unstable � size changed"
+if [ "$MARKER_1" != "$MARKER_2" ]; then
+  log "Item still unstable — it changed during the stabilization delay"
   exit 0
 fi
 
-log "Stable version confirmed"
+log "Stable item confirmed"
 log "Starting pipeline"
 
-"$PIPELINE_SCRIPT"
+# Stability has just been established, the pipeline does not wait again.
+HSA_STABILIZATION_DELAY=0 "$PIPELINE_SCRIPT"
 PIPELINE_RC=$?
 
 log "Pipeline finished with exit code $PIPELINE_RC"
 
 case "$PIPELINE_RC" in
-  0|30)
-    echo "$LATEST_VERSION" > "$LAST_FILE"
-    log "Version marked as processed"
+  # 4: an older backup failed. 40: the audit could not conclude. In both cases
+  # this item is archived, and running again would change nothing.
+  0|4|30|40)
+    echo "$LATEST" > "$LAST_FILE"
+    log "Item marked as processed"
+    ;;
+  75)
+    log "Pipeline postponed, it will be retried"
     ;;
   *)
     fail "Pipeline failed ($PIPELINE_RC)"

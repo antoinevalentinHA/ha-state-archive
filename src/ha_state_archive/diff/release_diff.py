@@ -10,7 +10,8 @@ Design goals:
 - bounded Markdown output;
 - binary-safe diffing;
 - idempotent generation;
-- persistent release state.
+- persistent release state;
+- credential values masked in reports, unless explicitly requested.
 """
 
 from __future__ import annotations
@@ -26,7 +27,10 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 
-__version__ = "0.9.0"
+from ha_state_archive.common.files import atomic_write_text, list_versions, sha256_file
+from ha_state_archive.common.redaction import redact_lines
+
+__version__ = "0.10.0"
 
 
 ANCHOR_RE = re.compile(r"(^|_)v(\d+)(?:\.(\d+))?(?:\.(\d+))?(?=_|$)")
@@ -39,6 +43,8 @@ DIFF_CONTEXT_LINES = 5
 
 EXCLUDE_PATTERNS = {
     ".storage/",
+    "secrets.yaml",
+    "secrets.yml",
     "__pycache__/",
     "*.log",
     "*.db",
@@ -73,26 +79,6 @@ class FileEntry:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-
-
-def atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
-
-
-def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    h = hashlib.sha256()
-
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
-            h.update(chunk)
-
-    return h.hexdigest()
 
 
 def snapshot_sha256(snapshot_dir: Path) -> str:
@@ -335,12 +321,27 @@ def read_utf8(path: Path) -> str | None:
         return None
 
 
+def _hunk_range(start: int, stop: int) -> str:
+    """Range notation of the unified diff format."""
+    length = stop - start
+    if length == 1:
+        return str(start + 1)
+    return f"{start + 1 if length else start},{length}"
+
+
+def _fence(lines: list[str]) -> str:
+    """A code fence longer than any run of backticks in the content."""
+    longest = max((len(run) for line in lines for run in re.findall(r"`+", line)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def unified_diff_for_file(
     old_path: Path,
     new_path: Path,
     rel: str,
     from_label: str,
     to_label: str,
+    redact: bool = True,
 ) -> tuple[list[str], int, bool, bool]:
     old_text = read_utf8(old_path)
     new_text = read_utf8(new_path)
@@ -348,24 +349,29 @@ def unified_diff_for_file(
     if old_text is None or new_text is None:
         return [], 0, False, False
 
-    diff_lines_full = list(
-        difflib.unified_diff(
-            old_text.splitlines(),
-            new_text.splitlines(),
-            fromfile=f"{from_label}:{rel}",
-            tofile=f"{to_label}:{rel}",
-            lineterm="",
-            n=DIFF_CONTEXT_LINES,
-        )
-    )
+    old_lines, new_lines = old_text.splitlines(), new_text.splitlines()
+    # Compared as they are, displayed redacted: a changed password still shows
+    # up as a change, without either value.
+    old_shown = redact_lines(old_lines) if redact else old_lines
+    new_shown = redact_lines(new_lines) if redact else new_lines
 
-    changed_volume = sum(
-        1
-        for line in diff_lines_full
-        if (line.startswith("+") or line.startswith("-"))
-        and not line.startswith("+++")
-        and not line.startswith("---")
-    )
+    diff_lines_full: list[str] = []
+    changed_volume = 0
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    for group in matcher.get_grouped_opcodes(DIFF_CONTEXT_LINES):
+        if not diff_lines_full:
+            diff_lines_full = [f"--- {from_label}:{rel}", f"+++ {to_label}:{rel}"]
+        first, last = group[0], group[-1]
+        diff_lines_full.append(
+            f"@@ -{_hunk_range(first[1], last[2])} +{_hunk_range(first[3], last[4])} @@"
+        )
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                diff_lines_full.extend(" " + line for line in old_shown[i1:i2])
+                continue
+            diff_lines_full.extend("-" + line for line in old_shown[i1:i2])
+            diff_lines_full.extend("+" + line for line in new_shown[j1:j2])
+            changed_volume += (i2 - i1) + (j2 - j1)
 
     truncated = False
     diff_lines = diff_lines_full
@@ -405,7 +411,7 @@ def is_excluded(path: str) -> bool:
     return False
 
 
-def compare_snapshots(left: Anchor, right: Anchor) -> dict:
+def compare_snapshots(left: Anchor, right: Anchor, redact: bool = True) -> dict:
     old_index = index_snapshot(left.path)
     new_index = index_snapshot(right.path)
 
@@ -453,6 +459,7 @@ def compare_snapshots(left: Anchor, right: Anchor) -> dict:
             rel,
             left.tag,
             right.tag,
+            redact,
         )
 
         if not is_text:
@@ -490,6 +497,7 @@ def compare_snapshots(left: Anchor, right: Anchor) -> dict:
         "binary_modified": binary_modified,
         "truncated_files": truncated_files,
         "output_size_truncated": output_size_truncated,
+        "redacted": redact,
         "old_index": old_index,
         "new_index": new_index,
     }
@@ -563,9 +571,10 @@ def build_diff_markdown(
         for item in result["detailed_files"]:
             lines.append(f"### `{item['path']}`")
             lines.append("")
-            lines.append("```diff")
+            fence = _fence(item["lines"])
+            lines.append(f"{fence}diff")
             lines.extend(item["lines"])
-            lines.append("```")
+            lines.append(fence)
             lines.append("")
     else:
         lines.append("- No detailed modified text file.")
@@ -605,6 +614,14 @@ def build_diff_markdown(
     lines.append("## Note")
     lines.append("")
     lines.append("Renames are not interpreted: a rename appears as deletion + addition.")
+    lines.append("")
+    if result["redacted"]:
+        lines.append(
+            "Values that look like credentials are masked. This is a safety net, not a "
+            "guarantee: review this report before sharing it."
+        )
+    else:
+        lines.append("**Credentials are NOT masked in this report: do not share it.**")
     lines.append("")
 
     return "\n".join(lines)
@@ -705,8 +722,9 @@ def produce_artifacts(
     releases_dir: Path,
     from_hash: str,
     to_hash: str,
+    redact: bool = True,
 ) -> tuple[Path, Path]:
-    result = compare_snapshots(left, right)
+    result = compare_snapshots(left, right, redact)
 
     diff_path = releases_dir / f"{left.tag}__to__{right.tag}.md"
     digest_path = releases_dir / f"{left.tag}__to__{right.tag}__digest.md"
@@ -746,12 +764,16 @@ def upsert_couple(
     state_root: Path,
     force: bool,
     hash_cache: dict[Path, str],
+    redact: bool = True,
 ) -> None:
     diff_path = releases_dir / f"{left.tag}__to__{right.tag}.md"
     digest_path = releases_dir / f"{left.tag}__to__{right.tag}__digest.md"
 
-    from_hash = hash_cache.setdefault(left.path, snapshot_sha256(left.path))
-    to_hash = hash_cache.setdefault(right.path, snapshot_sha256(right.path))
+    for path in (left.path, right.path):
+        if path not in hash_cache:
+            hash_cache[path] = snapshot_sha256(path)
+    from_hash = hash_cache[left.path]
+    to_hash = hash_cache[right.path]
 
     existing = find_existing_couple(data, left, right)
     same_hashes = (
@@ -773,7 +795,7 @@ def upsert_couple(
     status = "ok" if should_skip else "pending"
 
     if not should_skip:
-        produce_artifacts(left, right, releases_dir, from_hash, to_hash)
+        produce_artifacts(left, right, releases_dir, from_hash, to_hash, redact)
         produced_at = now_iso()
         status = "ok"
 
@@ -923,6 +945,44 @@ def print_report(
     print("")
 
 
+def select_version(selector: str, versions: list[Path]) -> Path:
+    """`latest`, `previous`, or the unambiguous beginning of a version name."""
+    if selector in ("latest", "previous"):
+        rank = 1 if selector == "latest" else 2
+        if len(versions) < rank:
+            raise ValueError(f"no '{selector}' version: {len(versions)} version(s) available")
+        return versions[-rank]
+    matches = [v for v in versions if v.name == selector] or [
+        v for v in versions if v.name.startswith(selector)
+    ]
+    if len(matches) != 1:
+        found = ", ".join(v.name for v in matches[:5]) or "none"
+        raise ValueError(f"version selector {selector!r} must match one version, found: {found}")
+    return matches[0]
+
+
+def compare_versions(versions_dir: Path, selectors: list[str], output: Path, redact: bool) -> None:
+    """Diff any two versions. Independent of release anchors and their state."""
+    versions = list_versions(versions_dir)
+    paths = [select_version(selector, versions) for selector in selectors]
+    if paths[0] == paths[1]:
+        raise ValueError("--compare requires two different versions")
+    left, right = (
+        Anchor(path.name, 0, 0, 0, path.name, path, parse_capture_datetime(path.name))
+        for path in paths
+    )
+    result = compare_snapshots(left, right, redact)
+    content = build_diff_markdown(
+        left, right, snapshot_sha256(left.path), snapshot_sha256(right.path), result
+    )
+    atomic_write_text(output, content.replace("# Release diff ", "# Version diff ", 1))
+    print(
+        f"{left.dirname} -> {right.dirname}: {len(result['added'])} added, "
+        f"{len(result['deleted'])} deleted, {len(result['modified'])} modified"
+    )
+    print(f"WRITE: {output}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate release diffs between versioned Home Assistant snapshots."
@@ -935,12 +995,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--releases-dir",
-        required=True,
         help="Directory where release diff Markdown files will be written.",
     )
     parser.add_argument(
         "--state-path",
-        required=True,
         help="Path to the persistent processed releases JSON state file.",
     )
     parser.add_argument(
@@ -953,6 +1011,25 @@ def main(argv: list[str] | None = None) -> int:
         nargs=2,
         metavar=("FROM", "TO"),
         help="Generate a diff for a specific release couple, for example: --couple v1 v2.",
+    )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("FROM", "TO"),
+        help=(
+            "Compare any two versions instead of release anchors. Each is 'latest', "
+            "'previous' or the beginning of a version name. Requires --output."
+        ),
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Markdown file written by --compare.",
+    )
+    parser.add_argument(
+        "--no-redact",
+        action="store_true",
+        help="Show credential values in reports. By default they are masked.",
     )
     parser.add_argument(
         "--dry-run",
@@ -968,6 +1045,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     versions_dir = Path(args.versions_dir).expanduser().resolve()
+
+    if args.compare:
+        if not args.output or args.couple:
+            parser.error("--compare requires --output and excludes --couple")
+        try:
+            compare_versions(
+                versions_dir,
+                args.compare,
+                Path(args.output).expanduser().resolve(),
+                redact=not args.no_redact,
+            )
+            return 0
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    if not args.releases_dir or not args.state_path:
+        parser.error("--releases-dir and --state-path are required")
     releases_dir = Path(args.releases_dir).expanduser().resolve()
     state_path = Path(args.state_path).expanduser().resolve()
     state_root = (
@@ -1013,6 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
                 state_root=state_root,
                 force=args.force,
                 hash_cache=hash_cache,
+                redact=not args.no_redact,
             )
 
         recompute_is_consecutive(data, anchors)

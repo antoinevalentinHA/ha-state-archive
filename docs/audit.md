@@ -60,6 +60,29 @@ Platforms currently classified as `runtime_yaml_authority`:
 
 ---
 
+## Configuration loading
+
+The engine starts from `configuration.yaml` and follows includes as Home
+Assistant does. Each file is analysed for the integration that loads it, never
+for its name or its directory, so any layout gives the same result:
+`automations.yaml`, `packages/`, `!include_dir_*`, inline sections, labelled
+keys such as `automation ui:`.
+
+Files outside the version are never read. `!secret` values are never resolved.
+
+### Analysis coverage
+
+A verdict is only as good as what could be read. The report has an *Analysis
+Coverage* section, and the verdict JSON an `analysis_complete` field:
+
+- a file that cannot be parsed is an anomaly (`unreadable_yaml`): Home Assistant
+  refuses such a configuration too;
+- an include whose target is absent from the archive makes the analysis
+  incomplete when it belongs to an audited integration. It is not an anomaly,
+  since the file may simply be outside the archived scope.
+
+---
+
 ## Extracted declarations
 
 The declaration extractor identifies YAML-declared entities.
@@ -81,8 +104,10 @@ Partial-confidence declarations are recorded for traceability but excluded from 
 
 The reference extractor detects entity references from:
 
-- structured YAML keys;
-- simple Jinja calls;
+- structured YAML keys (`entity_id`, `entity`, `entities`), in automations,
+  scripts, templates, scenes, groups and platforms;
+- simple Jinja calls, `states.domain.object` and filters such as
+  `'sensor.x' | states`, also over several lines;
 - dynamic Jinja patterns.
 
 Reference types include:
@@ -94,6 +119,9 @@ Reference types include:
 | `jinja_dynamic` | Dynamic or partially resolvable Jinja reference |
 
 Dynamic references are tracked separately and are not treated as broken static references.
+
+Comments, descriptions and Jinja comments are not references. Blueprint inputs
+are not analysed: their meaning is defined by the blueprint.
 
 ---
 
@@ -109,6 +137,7 @@ The audit engine currently reports the following anomaly classes:
 | `registry_duplicate` | Duplicate entity ID detected in registry |
 | `broken_reference` | Static reference to an entity absent from registry and declarations |
 | `non_canonical_entity_id_case` | Reference likely resolves but does not match canonical entity ID form |
+| `unreadable_yaml` | File loaded by the configuration that cannot be parsed |
 
 Broken reference severity depends on execution context.
 
@@ -126,11 +155,56 @@ Architectural observations are reported separately from anomalies.
 
 They do not increment `total_anomalies`.
 
-The primary observation type is:
+Observation types:
 
 | Type | Meaning |
 |---|---|
 | `runtime_yaml_observation` | YAML declaration belongs to a runtime YAML authority platform and is not expected in registry |
+| `unregistered_entity_reference` | Referenced entity declared without `unique_id`: it exists, but the registry cannot confirm it |
+| `ui_managed_helper` | Helper without YAML declaration, in a domain managed from the user interface |
+| `removed_template_syntax` | `platform: template`, removed in Home Assistant 2026.6 |
+| `duplicate_yaml_key` | Key defined twice in the same mapping, the first value is lost |
+
+---
+
+## Configuration file
+
+`--config` is optional. A file that cannot be used stops the audit.
+
+```yaml
+# Entities that exist at runtime but never in the registry.
+# sun.sun and zone.home are already known.
+system_entities:
+  - entity_id: sensor.example
+    rationale: "Created through the REST API"
+
+# Helper domains declared both in YAML and in the user interface.
+ui_managed_domains: [input_boolean]
+
+# Or: every helper is declared in YAML. A domain that disappears from the
+# configuration is then an anomaly, not a move to the user interface.
+# helpers_declared_in_yaml: true
+```
+
+A helper domain that YAML does not declare at all is considered managed from the
+user interface without any setting. When YAML declares some helpers of a domain,
+the others are reported as `registry_not_declared`, unless the domain is listed
+in `ui_managed_domains`.
+
+### What `ok` does not say
+
+- Files that the ingestion left out, because their name announces credentials or
+  because they are links, are known only with `--manifests-dir`. Give it: an
+  included directory that lacks one of them then makes the audit partial.
+- References are searched in automations, scripts, scenes, groups, templates and
+  entity platforms. The `source` of a `utility_meter`, an `alert` and dashboards
+  are read, not checked.
+- An entity that is disabled in Home Assistant is in the registry, and counts as
+  existing.
+- An included file emptied by mistake is valid YAML that declares nothing.
+
+Declare in `system_entities` what you know to be legitimate, not what you want
+to silence.
 
 ---
 
@@ -154,6 +228,7 @@ A bounded human-readable report produced at the path provided via `--report`.
 Contains:
 
 - system metadata (engine version, execution date, target path);
+- analysis coverage;
 - global statistics;
 - severity summary;
 - anomaly type summary;
@@ -170,7 +245,8 @@ Verdict values:
 
 | Verdict | Condition |
 |---|---|
-| `ok` | Zero actionable anomalies |
+| `ok` | Zero actionable anomalies, and the analysis is complete |
+| `unknown` | Zero actionable anomalies, but the analysis is incomplete, or there was nothing to analyse |
 | `critical` | At least one P0 anomaly |
 | `degraded` | Anomalies present, none at P0 |
 
@@ -184,6 +260,25 @@ The verdict JSON includes:
 - `total_anomalies`
 - `anomaly_categories`
 - `report_path`
+- `analysis_complete`, `analysed_files`, `coverage_problems` (engine 1.2.0 and later)
+- `execution`, `coverage`, `integrity` (engine 1.2.0 and later), see below
+- `other_unresolved_includes`: missing includes without effect on this audit, for
+  consumers that want to be stricter
+
+### Three separate questions
+
+| Field | Question | Values |
+|---|---|---|
+| `execution` | Did the audit run to its end? | `succeeded` |
+| `coverage` | Was everything it relies on read? | `complete`, `partial` |
+| `integrity` | What can be concluded? | `sound`, `anomalies`, `undetermined` |
+
+A partial audit that finds nothing proves nothing: `integrity` is
+`undetermined`, the verdict is `unknown` and the exit code `40`. Anomalies found
+by a partial audit are real: they are reported, but there may be others.
+
+When the audit fails, no verdict is written and `execution` is absent: the
+publisher sends an `error` verdict.
 
 ---
 
@@ -191,8 +286,9 @@ The verdict JSON includes:
 
 | Exit code | Meaning |
 |---:|---|
-| `0` | Audit completed successfully with no actionable anomalies |
+| `0` | Audit completed, everything was read, no actionable anomalies |
 | `30` | Audit completed with actionable anomalies detected |
+| `40` | Audit completed without finding anything, but a part of the configuration could not be read |
 | `1` | Input validation or configuration error |
 | `2` | Internal engine error |
 
@@ -201,7 +297,7 @@ The verdict JSON includes:
 ## CLI usage
 
 ```sh
-python3 src/ha_state_archive/audit/audit_engine.py \
+ha-state-audit \
   --ha-root /path/to/versions/2026-01-15_09-00_HomeAssistant \
   --config  /path/to/config/audit_config.yaml \
   --report  /path/to/reports/audit_2026-01-15.md
@@ -210,7 +306,7 @@ python3 src/ha_state_archive/audit/audit_engine.py \
 With verdict JSON for MQTT publication:
 
 ```sh
-python3 src/ha_state_archive/audit/audit_engine.py \
+ha-state-audit \
   --ha-root      /path/to/versions/2026-01-15_09-00_HomeAssistant \
   --config       /path/to/config/audit_config.yaml \
   --report       /path/to/reports/audit_2026-01-15.md \

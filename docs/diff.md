@@ -8,6 +8,21 @@ It is designed to support change management, release review and long-term config
 
 ---
 
+## Comparing two versions
+
+Any two versions can be compared, without release tags:
+
+```sh
+ha-state-diff --versions-dir /path/to/versions \
+  --compare previous latest --output /path/to/diffs/last.md
+```
+
+`--compare` takes `latest`, `previous`, or the beginning of a version name
+(`2026-05-13`), which must designate a single version. The release state is
+neither read nor written.
+
+---
+
 ## Output artifacts
 
 For every analyzed release couple, the engine produces two Markdown files:
@@ -39,6 +54,7 @@ Volatile runtime data is excluded from human-readable diffs.
 Default exclusions include:
 
 - `.storage/`;
+- `secrets.yaml`;
 - `__pycache__/`;
 - `*.log`;
 - `*.db`;
@@ -46,6 +62,16 @@ Default exclusions include:
 - `*.db-wal`.
 
 Excluded files are still reported in the digest.
+
+### Masked credentials
+
+Values that look like credentials (keys such as `password`, `token`, `api_key`,
+credentials in URLs, webhook identifiers, private keys) are replaced by
+`<redacted>`. A changed password remains visible as a change. `--no-redact`
+disables the mask.
+
+This is a safety net based on names and shapes, not a guarantee. Reports
+produced before version 0.10.0 are not masked: use `--force` to regenerate them.
 
 ### Snapshot integrity
 

@@ -1,0 +1,49 @@
+# ==========================================================
+# ha-state-archive — supervision from Home Assistant
+#
+# Package: copy to <config>/packages/ha_state_archive.yaml with
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Entity ids below are those Home Assistant derives from the names on first
+# start. Adapt the topic if you set HSA_MQTT_TOPIC.
+# ==========================================================
+
+mqtt:
+  sensor:
+    - name: "HA archive verdict"
+      unique_id: ha_state_archive_verdict
+      state_topic: "ha_state_archive/audit/state"
+      value_template: "{{ value_json.verdict }}"
+      json_attributes_topic: "ha_state_archive/audit/state"
+      icon: mdi:archive-check
+
+    - name: "HA archive anomalies"
+      unique_id: ha_state_archive_anomalies
+      state_topic: "ha_state_archive/audit/state"
+      value_template: "{{ value_json.total_anomalies | default(none, true) }}"
+      state_class: measurement
+
+    - name: "HA archive last run"
+      unique_id: ha_state_archive_last_run
+      state_topic: "ha_state_archive/audit/state"
+      value_template: "{{ value_json.published_at }}"
+      device_class: timestamp
+
+template:
+  - binary_sensor:
+      # A pipeline that stopped running publishes nothing: only the age of the
+      # last message reveals it. Adjust the delay to your backup schedule.
+      - name: "HA archive stale"
+        unique_id: ha_state_archive_stale
+        device_class: problem
+        state: >-
+          {% set last = states('sensor.ha_archive_last_run') | as_datetime(none) %}
+          {{ last is none or now() - last > timedelta(days=2) }}
+
+      - name: "HA archive problem"
+        unique_id: ha_state_archive_problem
+        device_class: problem
+        # `unknown` is a verdict of the audit: it could not read everything, so
+        # it proves nothing. Home Assistant also uses it before the first message.
+        state: "{{ states('sensor.ha_archive_verdict') in ('critical', 'error', 'unknown') }}"

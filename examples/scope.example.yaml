@@ -1,0 +1,23 @@
+# ha-state-archive — custom archived file set (ha-state-extract --scope FILE)
+#
+# Globs relative to the Home Assistant configuration directory:
+#   *   any characters within one directory level
+#   **  any number of levels
+#
+# configuration.yaml and .storage/core.entity_registry are always archived.
+# secrets.yaml, the rest of .storage, databases and private keys never are,
+# whatever this file says.
+
+include:
+  - "**/*.yaml"
+  - "**/*.jinja"
+  - ".HA_VERSION"
+
+exclude:
+  - "custom_components/**"
+  - "www/**"
+  # These commonly hold clear-text credentials. Remove a line only if you want
+  # them in the archive.
+  - "esphome/**"
+  - "zigbee2mqtt/**"
+  - "**/go2rtc.yaml"

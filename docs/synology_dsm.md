@@ -25,34 +25,34 @@ Typical execution flow:
 Home Assistant backup
         |
         v
-Extraction (extract.py)
-        |
-        v
 Watcher stabilization (watch_new_backup.sh)
         |
         v
-Audit (audit_engine.py)
+Pipeline (run_pipeline.sh)
+  extraction, audit, MQTT publication
         |
         v
-MQTT publication (publish_audit_mqtt.py)
+Retention management (ha-state-retention)
         |
         v
-Retention management (retention_manager.py)
-        |
-        v
-Quarantine purge (quarantine_purger.py)
+Quarantine purge (ha-state-purge)
 ```
 
 ---
 
 ## Recommended DSM tasks
 
-| Task | Script | Purpose | Frequency |
+| Task | Command | Purpose | Frequency |
 |---|---|---|---|
-| Extraction | `scripts/run_pipeline.sh` | Extract, audit and publish in sequence | Periodic |
-| Watcher | `scripts/watch_new_backup.sh` | Detect and stabilize new versions | Every few minutes |
-| Retention | `retention_manager.py` | Classify and quarantine artifacts | Daily |
-| Purge | `quarantine_purger.py` | Permanently delete expired quarantine folders | Weekly |
+| Watcher | `scripts/watch_new_backup.sh` | Detect a new stable backup and run the pipeline | Every few minutes |
+| Verification | `ha-state-verify` | Detect altered versions | Weekly |
+| Retention | `ha-state-retention` | Classify and quarantine artifacts | Daily |
+| Purge | `ha-state-purge` | Permanently delete expired quarantine folders | Weekly |
+
+`scripts/run_pipeline.sh` can also be scheduled directly, for instance once a day
+after the backup: it waits for the backup to be stable by itself.
+
+With Container Manager, `examples/compose.example.yml` replaces the first task.
 
 ---
 
@@ -69,12 +69,20 @@ Set them in the DSM task environment or in a sourced shell file before execution
 | `HSA_VERSIONS_DIR` | No | Extracted version directory. Default: `$HSA_BASE_DIR/versions` |
 | `HSA_TEMP_DIR` | No | Temporary staging directory. Default: `$HSA_BASE_DIR/temp` |
 | `HSA_STATE_FILE` | No | Ingestion state JSON file. Default: `$HSA_BASE_DIR/state/processed_backups.json` |
-| `HSA_AUDIT_CONFIG` | Yes | Path to the audit configuration YAML file |
+| `HSA_PROFILE` | No | Archived files: `standard` (any layout) or `numbered`. Default: `numbered` |
+| `HSA_SCOPE_FILE` | No | Custom archived file set, replaces `HSA_PROFILE` |
+| `HSA_LIMIT` | No | Number of most recent backups to consider. Default: `1` |
+| `HSA_STABILIZATION_DELAY` | No | Seconds during which a backup must not change. Default: `60` |
+| `HSA_AUDIT_CONFIG` | No | Path to the audit configuration YAML file |
 | `HSA_REPORTS_DIR` | No | Audit Markdown report directory. Default: `$HSA_BASE_DIR/reports` |
 | `HSA_VERDICT_DIR` | No | Audit verdict JSON directory. Default: `$HSA_BASE_DIR/verdicts` |
-| `HSA_HASSIO_TAR` | Yes | Path to the `hassio-tar` binary |
-| `HSA_MQTT_ENV` | No | Path to the MQTT credentials env file. Falls back to environment variables if not set |
-| `HASSIO_PASSWORD` | Yes | Home Assistant backup decryption password. Never logged. |
+| `HSA_HASSIO_TAR` | No | Path to a `hassio-tar` binary. Default: native decryption |
+| `HSA_MQTT_ENV` | No | Path to the MQTT credentials env file. Falls back to environment variables. Without either, nothing is published |
+| `HSA_MQTT_TOPIC` | No | MQTT topic. Default: `ha_state_archive/audit/state` |
+| `HSA_PYTHON` | No | Python interpreter, for instance the one of a virtual environment. Default: `python3` |
+| `HSA_LOG_STDOUT` | No | `1` to log to the standard output instead of `$HSA_BASE_DIR/logs/pipeline` |
+| `HASSIO_PASSWORD` | Yes, if encrypted | Backup encryption key. Never logged |
+| `HASSIO_PASSWORD_FILE` | Alternative | File holding the key, preferable to a variable visible in a DSM task |
 
 ---
 
@@ -112,7 +120,7 @@ The implementation assumes:
 - persistent storage availability;
 - local filesystem access;
 - Python 3.11 or newer;
-- `hassio-tar` available and executable.
+- the `decrypt` extra, or a `hassio-tar` binary, for encrypted backups.
 
 ---
 
@@ -120,14 +128,14 @@ The implementation assumes:
 
 The architecture intentionally separates:
 
-- backup decryption (`extract.py` + `hassio-tar`);
+- backup decryption (`extract.py`);
 - version observation and audit (`audit_engine.py`);
 - retention decisions (`retention_manager.py`);
 - supervision publication (`publish_audit_mqtt.py`).
 
 `HASSIO_PASSWORD` is only required during the extraction step.
-It is never written to disk, never included in reports or logs,
-and never passed to any component other than `hassio-tar`.
+It is never written to disk, never included in reports or logs, and removed
+from the environment of the audit and publication steps.
 
 Only `core.entity_registry` is extracted from `.storage/`.
 All other `.storage/` files remain in the encrypted backup and are never extracted.

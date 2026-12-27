@@ -28,7 +28,11 @@ DEFAULT_TOPIC = "ha_state_archive/audit/state"
 CONTRACT_VERSION = "1.0.0"
 STRICT_FRESHNESS_SECONDS = 5 * 60
 MQTT_KEEPALIVE_SECONDS = 30
-VALID_AUDIT_RETURN_CODES = (0, 30)
+MQTT_CONNECT_TIMEOUT_SECONDS = 10
+MQTT_PUBLISH_TIMEOUT_SECONDS = 10
+# 40: the audit ran, but could not conclude. The verdict is `unknown`.
+VERDICTS_BY_RETURN_CODE = {0: ("ok",), 30: ("degraded", "critical"), 40: ("unknown",)}
+VALID_AUDIT_RETURN_CODES = tuple(VERDICTS_BY_RETURN_CODE)
 
 
 def log_error(message: str) -> None:
@@ -61,6 +65,8 @@ def load_mqtt_config(path: str | None) -> dict:
         MQTT_PORT="1883"
         MQTT_USERNAME="user"
         MQTT_PASSWORD="password"
+
+    Optional keys: MQTT_TLS ("true" or "false") and MQTT_CA_FILE.
     """
 
     values = {}
@@ -71,7 +77,7 @@ def load_mqtt_config(path: str | None) -> dict:
 
         try:
             with open(path, "r", encoding="utf-8") as file:
-                for line in file:
+                for number, line in enumerate(file, start=1):
                     line = line.rstrip("\n")
 
                     if not line or line.lstrip().startswith("#"):
@@ -80,13 +86,17 @@ def load_mqtt_config(path: str | None) -> dict:
                     match = _ENV_LINE_RE.match(line)
 
                     if match is None:
+                        # Never echo the line: it may hold a password.
+                        log_error(
+                            f'{path}: line {number} ignored, expected KEY="value"'
+                        )
                         continue
 
                     values[match.group(1)] = match.group(2)
         except OSError as error:
             raise ValueError(f"failed to read MQTT config file: {error}") from error
 
-    for key in _REQUIRED_MQTT_KEYS:
+    for key in (*_REQUIRED_MQTT_KEYS, "MQTT_TLS", "MQTT_CA_FILE"):
         if key not in values and key in os.environ:
             values[key] = os.environ[key]
 
@@ -104,11 +114,18 @@ def load_mqtt_config(path: str | None) -> dict:
     except ValueError as error:
         raise ValueError(f"MQTT_PORT is not numeric: {values['MQTT_PORT']!r}") from error
 
+    tls = values.get("MQTT_TLS", "").lower() or "false"
+    if tls not in ("true", "false"):
+        # A typo must not silently send the credentials in clear text.
+        raise ValueError('MQTT_TLS must be "true" or "false"')
+
     return {
         "host": values["MQTT_HOST"],
         "port": port,
         "username": values["MQTT_USERNAME"],
         "password": values["MQTT_PASSWORD"],
+        "tls": tls == "true",
+        "ca_file": values.get("MQTT_CA_FILE") or None,
     }
 
 
@@ -195,19 +212,30 @@ def build_error_payload(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def mqtt_close(client) -> None:
+    """Disconnect first: loop_stop() alone waits forever for a message that the
+    broker never acknowledged."""
+    try:
+        client.disconnect()
+    except Exception:
+        pass
+
+    client.loop_stop()
+
+
 def mqtt_connect(config: dict):
-    connected = threading.Event()
+    answered = threading.Event()
     connect_result = {"rc": None}
 
     def on_connect(client, userdata, flags, rc):
         connect_result["rc"] = rc
-
-        if rc == 0:
-            connected.set()
+        answered.set()
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
     client.on_connect = on_connect
     client.username_pw_set(config["username"], config["password"])
+    if config.get("tls"):
+        client.tls_set(ca_certs=config.get("ca_file"))
     client.connect(
         config["host"],
         config["port"],
@@ -215,23 +243,13 @@ def mqtt_connect(config: dict):
     )
     client.loop_start()
 
-    if not connected.wait(timeout=10):
-        client.loop_stop()
-
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+    if not answered.wait(timeout=MQTT_CONNECT_TIMEOUT_SECONDS):
+        mqtt_close(client)
 
         raise RuntimeError("MQTT connect timeout: CONNACK not received")
 
     if connect_result["rc"] != 0:
-        client.loop_stop()
-
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        mqtt_close(client)
 
         raise RuntimeError(f"MQTT connection refused: rc={connect_result['rc']}")
 
@@ -242,8 +260,8 @@ def mqtt_publish_sync(client, topic: str, payload: str, qos: int) -> bool:
     info = client.publish(topic, payload, qos=qos, retain=True)
 
     try:
-        info.wait_for_publish()
-    except RuntimeError as error:
+        info.wait_for_publish(timeout=MQTT_PUBLISH_TIMEOUT_SECONDS)
+    except (RuntimeError, ValueError) as error:
         log_error(f"publish wait failed: {error}")
         return False
 
@@ -281,10 +299,21 @@ def decide_payload(
             "error/verdict_json_malformed",
         )
 
+    if data["verdict"] not in VERDICTS_BY_RETURN_CODE[audit_return_code]:
+        # The file of another run: this one could not write its own.
+        return (
+            build_error_payload(
+                reason="verdict_json_stale",
+                detail=f"exit_code={audit_return_code}, verdict={data['verdict']}",
+            ),
+            "error/verdict_json_stale(verdict does not match the exit code)",
+        )
+
     if strict_freshness:
         age_seconds = int(time.time()) - mtime
 
-        if age_seconds > STRICT_FRESHNESS_SECONDS:
+        # A date in the future says nothing about the age.
+        if age_seconds > STRICT_FRESHNESS_SECONDS or age_seconds < -60:
             return (
                 build_error_payload(
                     reason="verdict_json_stale",
@@ -304,21 +333,32 @@ def decide_payload(
     )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="publish_audit_mqtt",
         description="Publish a compact audit verdict to MQTT.",
     )
     parser.add_argument(
         "--verdict-json",
-        required=True,
         help="Path to the compact audit verdict JSON file.",
     )
     parser.add_argument(
         "--audit-rc",
         type=int,
-        required=True,
-        help="Audit command return code. Expected values: 0 or 30.",
+        help="Audit command return code. Expected values: 0, 30 or 40.",
+    )
+    parser.add_argument(
+        "--error-reason",
+        choices=("extraction_failed", "no_version_available"),
+        help=(
+            "Publish an error verdict because no audit could run. "
+            "Replaces --verdict-json and --audit-rc."
+        ),
+    )
+    parser.add_argument(
+        "--error-detail",
+        default="",
+        help="Short detail published with --error-reason.",
     )
     parser.add_argument(
         "--mqtt-env",
@@ -346,7 +386,9 @@ def main() -> int:
         ),
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.error_reason is None and (args.verdict_json is None or args.audit_rc is None):
+        parser.error("--verdict-json and --audit-rc are required without --error-reason")
 
     try:
         mqtt_config = load_mqtt_config(args.mqtt_env)
@@ -354,11 +396,15 @@ def main() -> int:
         log_error(f"configuration error: {error}")
         return 2
 
-    payload, decision = decide_payload(
-        verdict_json_path=args.verdict_json,
-        audit_return_code=args.audit_rc,
-        strict_freshness=args.strict_freshness,
-    )
+    if args.error_reason is not None:
+        payload = build_error_payload(reason=args.error_reason, detail=args.error_detail)
+        decision = f"error/{args.error_reason}"
+    else:
+        payload, decision = decide_payload(
+            verdict_json_path=args.verdict_json,
+            audit_return_code=args.audit_rc,
+            strict_freshness=args.strict_freshness,
+        )
     log_error(f"decision: {decision}")
 
     try:
@@ -383,12 +429,7 @@ def main() -> int:
         else:
             log_error(f"published on {args.topic} ({len(payload)} bytes)")
     finally:
-        client.loop_stop()
-
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        mqtt_close(client)
 
     return exit_code
 

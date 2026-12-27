@@ -1,0 +1,68 @@
+# ==========================================================
+# ha-state-archive — Docker Compose example
+#
+# From Home Assistant backups to a searchable, audited archive:
+#
+#   backups (read-only) -> ha-state-archive -> versions
+#                                                 | read-only
+#                                                 v
+#                                         ha-archive-search
+#
+# First run:
+#   cp examples/compose.example.yml compose.yml
+#   cp examples/env.example .env            # then edit it
+#   mkdir -p data secrets
+#   printf '%s' 'YOUR-BACKUP-ENCRYPTION-KEY' > secrets/backup_key
+#   chmod 600 secrets/backup_key
+#   docker compose run --rm ha-state-archive ha-state-init --root /data --apply
+#   docker compose up -d
+# ==========================================================
+
+services:
+  ha-state-archive:
+    image: ghcr.io/antoinevalentinha/ha-state-archive:${HSA_TAG:-latest}
+    # Owner of the archive. Must be able to read the backups, ./data and
+    # ./secrets/backup_key.
+    user: "${HSA_UID:-1000}:${HSA_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    environment:
+      HSA_BACKUP_DIR: /backups
+      HSA_PROFILE: standard
+      HSA_AUDIT_CONFIG: /data/config/audit_config.yaml
+      HASSIO_PASSWORD_FILE: /run/secrets/backup_key
+      # Optional: create data/config/mqtt.env, then uncomment.
+      # HSA_MQTT_ENV: /data/config/mqtt.env
+      TZ: ${TZ:-UTC}
+    volumes:
+      # Where Home Assistant stores its backups, never written to.
+      - ${HSA_BACKUPS:?set HSA_BACKUPS in .env}:/backups:ro
+      # versions/ and temp/ must stay in the same volume (atomic commit).
+      - ./data:/data
+    secrets:
+      - backup_key
+    # Looks for a new, stable backup every 5 minutes.
+    command:
+      - sh
+      - -c
+      - while :; do ha-state-watch || true; sleep 300; done
+
+  # Optional companion: full-text search across archived versions.
+  # https://github.com/antoinevalentinHA/ha-archive-search
+  ha-archive-search:
+    image: ghcr.io/antoinevalentinha/ha-archive-search:latest
+    # Same user as above, so that every archived file is readable.
+    user: "${HSA_UID:-1000}:${HSA_GID:-1000}"
+    restart: unless-stopped
+    environment:
+      HA_SEARCH_VERSIONS_ROOT: /versions
+    volumes:
+      - ./data/versions:/versions:ro
+    ports:
+      # Local access only: this application has no authentication.
+      - "127.0.0.1:8099:8099"
+    profiles: ["search"]    # docker compose --profile search up -d
+
+secrets:
+  backup_key:
+    file: ./secrets/backup_key

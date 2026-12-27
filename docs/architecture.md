@@ -28,10 +28,10 @@ The architecture is designed to minimize coupling between Home Assistant runtime
 Home Assistant Backup
         |
         v
- Ingestion Layer
+Stabilization Watcher
         |
         v
-Stabilization Watcher
+ Ingestion Layer
         |
         v
  Immutable Versions
@@ -65,6 +65,7 @@ Stabilization Watcher
 | `retention` | Quarantine and purge policies |
 | `mqtt` | Home Assistant supervision projection |
 | `reports` | Markdown and digest generation |
+| `verify` | Integrity of archived versions |
 
 ---
 

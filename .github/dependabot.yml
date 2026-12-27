@@ -24,7 +24,7 @@ updates:
           - "*"
 
   - package-ecosystem: "docker"
-    directory: "/docker"
+    directory: "/"
     schedule:
       interval: "weekly"
 

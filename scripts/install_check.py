@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -178,14 +177,34 @@ def check_package_importable() -> None:
         warn("package not importable: ha_state_archive (not installed or not in PYTHONPATH)")
 
 
-def check_commands() -> None:
-    for cmd in ("tar", "gzip"):
-        path = shutil.which(cmd)
+def check_dependencies() -> None:
+    for module, package in (("yaml", "PyYAML"), ("slugify", "python-slugify")):
+        try:
+            importlib.import_module(module)
+            ok(f"dependency available: {package}")
+        except ImportError:
+            warn(f"dependency missing: {package} (pip install {package})")
 
-        if path:
-            ok(f"command available: {cmd} ({path})")
+
+def check_decryption() -> None:
+    """Encrypted backups need one of two backends. Clear backups need none."""
+    binary = os.environ.get("HSA_HASSIO_TAR")
+
+    if binary:
+        if os.path.isfile(binary) and os.access(binary, os.X_OK):
+            ok(f"decryption backend: hassio-tar ({binary})")
         else:
-            fail(f"command not found: {cmd}")
+            fail(f"HSA_HASSIO_TAR is not an executable file: {binary}")
+        return
+
+    try:
+        importlib.import_module("securetar")
+        ok("decryption backend: securetar")
+    except ImportError:
+        warn(
+            "no decryption backend: encrypted backups cannot be read "
+            "(pip install 'ha-state-archive[decrypt]' or set HSA_HASSIO_TAR)"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +260,8 @@ def main() -> int:
         warn("MQTT configuration not checked (--mqtt-env not provided)")
 
     check_package_importable()
-    check_commands()
+    check_dependencies()
+    check_decryption()
 
     print()
 
