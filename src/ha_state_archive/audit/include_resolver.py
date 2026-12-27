@@ -244,6 +244,24 @@ class Configuration:
                 out.append((path.stem, document.data, path))
         return out
 
+    def read_everything(self) -> None:
+        """Open the includes that no extractor follows, `customize` for example.
+        A file nobody opened would otherwise look like a file that was read."""
+        for section in list(self.sections):
+            self._visit(section.value, section.file, section.domain, ())
+
+    def _visit(self, value: Any, file: Path, domain: str, stack: tuple[Path, ...]) -> None:
+        if isinstance(value, Include):
+            for _, data, origin in self.open(value, file, domain):
+                self.guard(origin, stack)
+                self._visit(data, origin, domain, (*stack, origin))
+        elif isinstance(value, dict):
+            for body in value.values():
+                self._visit(body, file, domain, stack)
+        elif isinstance(value, list):
+            for item in value:
+                self._visit(item, file, domain, stack)
+
     # -- internals ----------------------------------------------------------
 
     def _document(self, path: Path) -> Document:

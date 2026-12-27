@@ -269,6 +269,20 @@ def test_missing_include_is_never_silent(ha):
     assert verdict["other_unresolved_includes"] == ["logger.yaml"]
 
 
+def test_a_file_that_no_check_uses_must_still_be_readable(ha):
+    ha.write("configuration.yaml", "homeassistant:\n  customize: !include_dir_merge_named custom\n"
+             "lovelace:\n  dashboards: !include dashboards.yaml\ninput_boolean:\n  holiday:\n")
+    ha.registry(("input_boolean.holiday", "input_boolean"))
+    ha.write("custom/good.yaml", "light.a:\n  icon: x\n")
+    code, _, _, verdict, text = ha.audit()
+    assert code == 0 and verdict["other_unresolved_includes"] == ["dashboards.yaml"]
+    assert "dashboards.yaml" in text and verdict["analysed_files"] == 2
+    ha.write("custom/bad.yaml", "light.b: [\n")
+    code, anomalies, _, verdict, _ = ha.audit()
+    assert code == 30 and anomalies == {("unreadable_yaml", "custom/bad.yaml")}
+    assert verdict["coverage"] == "partial"
+
+
 def test_a_partial_audit_still_reports_what_it_found(ha):
     ha.write("configuration.yaml", "automation: !include a.yaml\nscript: !include gone.yaml\n")
     ha.write("a.yaml", "- id: '1'\n  entity_id: light.gone\n")

@@ -504,6 +504,7 @@ def _check_yaml_sources(
     result: AuditResult,
 ) -> None:
     """Files that cannot be read, keys silently lost, syntax no longer loaded."""
+    config.read_everything()
     for problem in config.problems:
         relevant = problem.kind == "unreadable" or problem.domain in _ANALYSED_DOMAINS
         (result.coverage_problems if relevant else result.other_problems).append(problem)

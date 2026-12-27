@@ -32,6 +32,7 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `ha-state-verify`: integrity manifests and verification of archived versions.
 - `diff`: `--compare` for any two versions, without release tags.
 - `audit`: analysis coverage, in the report and in the verdict (`analysis_complete`, `analysed_files`, `coverage_problems`).
+- `audit`: every included file is opened, even when no check uses it; an unreadable one can no longer hide behind a complete audit.
 - `audit`: `unreadable_yaml` anomaly; `unregistered_entity_reference`, `ui_managed_helper`, `removed_template_syntax` and `duplicate_yaml_key` observations; `ui_managed_domains` setting. `--config` is optional.
 - `mqtt`: TLS, error verdicts sent when the extraction fails.
 - `init`: purge policy and audit configuration.
