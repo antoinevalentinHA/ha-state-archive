@@ -73,22 +73,35 @@ STANDARD_EXCLUDE = (
     "backups/**",
     "**/node_modules/**",
     "esphome/**",
-    "zigbee2mqtt/**",
-    "**/go2rtc.yaml",
+    "**/zigbee2mqtt*/**",
+    "**/go2rtc*.y*ml",
     "**/frigate*.y*ml",
+    "**/frigate*/**",
     "known_devices.yaml",
     "ip_bans.yaml",
 )
 
+# Compared without regard to case, at any level: copies such as
+# `old/.storage/` or `Secrets.yaml.bak` hold the same credentials.
 DENIED = (
-    "**/secrets.yaml",
-    "**/secrets.yml",
-    ".storage/**",
-    ".cloud/**",
+    "**/secret.*",
+    "**/secrets.*",
+    "**/secrets_*",
+    "**/secrets-*",
+    "**/secrets/**",
+    "**/*_secrets.y*ml*",
+    "**/*-secrets.y*ml*",
+    "**/*.secrets.y*ml*",
+    "**/.storage*/**",
+    "**/.cloud*/**",
     "**/.HA_RESTORE",
     "**/.ssh/**",
     "**/.git/**",
-    "**/.env",
+    "**/.env*",
+    "**/id_rsa*",
+    "**/id_dsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
     "**/*.pem",
     "**/*.key",
     "**/*.p12",
@@ -101,7 +114,7 @@ DENIED = (
 _DENIED_EXCEPTIONS = frozenset({ENTITY_REGISTRY})
 
 
-def _compile(patterns) -> re.Pattern[str]:
+def _compile(patterns, flags: int = 0) -> re.Pattern[str]:
     """Translate globs. `**` crosses directories, `*` and `?` do not."""
     parts = []
     for pattern in patterns:
@@ -125,10 +138,10 @@ def _compile(patterns) -> re.Pattern[str]:
                 i += 1
         parts.append(regex)
     # An empty pattern list must match nothing.
-    return re.compile("(?:" + "|".join(parts) + r")\Z" if parts else r"(?!)", re.DOTALL)
+    return re.compile("(?:" + "|".join(parts) + r")\Z" if parts else r"(?!)", re.DOTALL | flags)
 
 
-_DENIED_RE = _compile(DENIED)
+_DENIED_RE = _compile(DENIED, re.IGNORECASE)
 
 
 def is_denied(path: str) -> bool:
@@ -151,7 +164,7 @@ class Scope:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_include_re", _compile(self.include))
-        object.__setattr__(self, "_exclude_re", _compile(self.exclude))
+        object.__setattr__(self, "_exclude_re", _compile(self.exclude, re.IGNORECASE))
 
     def selects(self, path: str) -> bool:
         if is_denied(path):

@@ -38,8 +38,14 @@ or lost) is not extracted again, which would undo a retention decision. Use
 
 ### Existing versions are never deleted
 
-`--force` moves the replaced version to quarantine, once the new one is
-complete. When the new extraction fails, the existing version stays in place.
+`--force` moves the replaced version to quarantine, with its manifest, once the
+new one is in place. When the new extraction fails, the existing version stays
+in place. When the run is interrupted, the next one finishes the replacement or
+undoes it.
+
+These quarantined versions go to `<versions-dir>/_quarantine` by default. Pass
+the directory of your retention policy with `--quarantine-dir`, so that a single
+purge covers both.
 
 ### Integrity manifest
 
@@ -252,5 +258,6 @@ ha-state-extract \
 |---:|---|
 | `0` | Completed successfully, or nothing to do |
 | `1` | Fatal error (missing prerequisite, invalid scope, extraction failure with `--stop-on-error`) |
-| `3` | At least one backup could not be extracted. The others were processed |
+| `3` | The most recent backup could not be extracted. The others were processed |
+| `4` | The most recent backup is archived, an older one could not be extracted |
 | `75` | Another extraction is running. Nothing was done |

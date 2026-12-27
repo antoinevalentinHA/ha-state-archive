@@ -321,3 +321,142 @@ def test_source_backups_are_never_modified(site):
     site.run(); site.run("--force")
     assert (backup.read_bytes(), backup.stat().st_mtime_ns) == before
     assert [p.name for p in site.backups.iterdir()] == ["b.tar"]
+
+
+# --- replacement of an existing version --------------------------------------
+
+class Crash(BaseException):
+    """The process stops here: no handler of the program runs."""
+
+
+def verify(site) -> int:
+    from ha_state_archive.tools import verify as tool
+    return tool.main(["--versions-dir", str(site.versions),
+                      "--manifests-dir", str(site.state.parent / "manifests")])
+
+
+@pytest.fixture
+def replaced(site):
+    """An archived version whose backup now gives another content."""
+    backup = factory.make_backup(site.backups / "b.tar")
+    assert site.run() == 0
+    site.old = extract.index_tree(site.versions / VERSION)
+    factory.make_backup(backup, {**factory.STANDARD_LAYOUT, "configuration.yaml": "new: 1\n"})
+    return site
+
+
+def test_quarantined_version_keeps_its_manifest(replaced):
+    assert replaced.run("--force") == 0
+    moved = next((replaced.versions / "_quarantine").glob(f"*/{VERSION}"))
+    manifest = json.loads(moved.with_name(VERSION + ".manifest.json").read_text())
+    assert manifest["files"] == replaced.old == extract.index_tree(moved)
+    assert replaced.names() == [VERSION] and verify(replaced) == 0
+
+
+def test_commit_failure_restores_the_previous_version(replaced, monkeypatch):
+    real = Path.replace
+    def refuse(self, target):
+        if self.name.startswith(".extract_"):
+            raise OSError(errno.EXDEV, "cross-device link")
+        return real(self, target)
+    monkeypatch.setattr(Path, "replace", refuse)
+    assert replaced.run("--force") == extract.EXIT_BACKUP_FAILED
+    assert replaced.names() == [VERSION]
+    assert extract.index_tree(replaced.versions / VERSION) == replaced.old
+    assert verify(replaced) == 0
+
+
+def test_unusable_quarantine_changes_nothing(replaced):
+    (replaced.versions / "_quarantine").write_text("not a directory")
+    assert replaced.run("--force", "--profile", "standard") == extract.EXIT_BACKUP_FAILED
+    assert extract.index_tree(replaced.versions / VERSION) == replaced.old
+    assert verify(replaced) == 0
+
+
+@pytest.mark.parametrize("step", ["commit", "manifest", "quarantine"])
+def test_interrupted_force_never_empties_the_archive(replaced, monkeypatch, step):
+    def crash(*_, **__):
+        raise Crash
+    with monkeypatch.context() as patch:
+        if step == "commit":
+            real = Path.replace
+            patch.setattr(Path, "replace", lambda self, target: (
+                crash() if self.name.startswith(".extract_") else real(self, target)))
+        elif step == "manifest":
+            patch.setattr(extract, "write_manifest", crash)
+        else:
+            patch.setattr(extract, "move_to_quarantine", crash)
+        with pytest.raises(Crash):
+            replaced.run("--force")
+
+    replaced.run()
+    assert replaced.names() == [VERSION]
+    assert verify(replaced) == 0
+    copies = [p for p in replaced.versions.rglob("configuration.yaml")]
+    contents = {extract.index_tree(p.parent)["configuration.yaml"]["sha256"] for p in copies}
+    assert replaced.old["configuration.yaml"]["sha256"] in contents
+
+
+# --- selection ---------------------------------------------------------------
+
+@pytest.mark.parametrize("path", [
+    "old/.storage/auth", "old/.cloud/production_auth.json", ".STORAGE/auth", "Secrets.yaml",
+    "secrets.yaml.bak", "secrets_old.yaml", "packages/my_secrets.yaml", "secrets/mqtt.yaml",
+    "id_rsa", "keys/id_ed25519.pub", "a.PEM", ".env.local", "00_documentation/.storage/auth",
+])
+def test_copies_of_credential_files_are_denied_everywhere(tmp_path, path):
+    file = tmp_path / "scope.yaml"
+    file.write_text("include: ['**']\n")
+    for scope in (*PROFILES.values(), load_scope(file)):
+        assert not scope.selects(path)
+
+
+@pytest.mark.parametrize("path", ["go2rtc.yml", "Frigate.yml", "config/zigbee2mqtt/configuration.yaml", "frigate/config.yml", "zigbee2mqtt_old/configuration.yaml"])
+def test_standard_profile_leaves_out_files_known_to_hold_credentials(path):
+    assert not PROFILES["standard"].selects(path)
+
+
+def test_a_disguised_path_does_not_bypass_the_denial(site):
+    factory.make_backup(site.backups / "b.tar", {
+        **factory.STANDARD_LAYOUT, "./.storage/auth": "SECRET", ".//.storage/./auth_provider": "SECRET"})
+    file = site.root / "scope.yaml"
+    file.write_text("include: ['**']\n")
+    assert site.run("--scope", str(file)) == 0
+    stored = {p.name for p in (site.versions / VERSION / ".storage").iterdir()}
+    assert stored == {"core.entity_registry"}
+
+
+# --- robustness ----------------------------------------------------------------
+
+def test_an_older_failure_is_distinguished_from_the_latest(site):
+    old = site.backups / "a_2020-01-01_10.00_x.tar"
+    old.write_bytes(b"\0" * 100)
+    factory.make_backup(site.backups / "b.tar")
+    assert site.run() == extract.EXIT_OLDER_BACKUP_FAILED
+    assert site.run("--limit", "1") == 0
+
+
+def test_two_backups_with_the_same_name_are_both_archived(site):
+    factory.make_backup(site.backups / "a.tar")
+    factory.make_backup(site.backups / "b.tar", {**factory.STANDARD_LAYOUT, "configuration.yaml": "b: 1\n"})
+    assert site.run() == 0
+    assert len(site.names()) == 2
+    before = site.names()
+    assert site.run() == 0 and site.names() == before
+
+
+def test_an_unusable_entry_does_not_hide_the_backups(site):
+    (site.backups / "z.tar").symlink_to("missing")
+    (site.backups / "x_2026-13-01_99.99_y.tar").write_bytes(b"")
+    os.utime(site.backups / "x_2026-13-01_99.99_y.tar", (0, 0))
+    factory.make_backup(site.backups / "b.tar")
+    assert site.run() == extract.EXIT_OLDER_BACKUP_FAILED
+    assert site.names() == [VERSION]
+
+
+def test_adoption_records_the_scope_of_the_interrupted_run(site):
+    factory.make_backup(site.backups / "b.tar")
+    assert site.run("--profile", "standard") == 0
+    site.state.unlink()
+    assert site.run() == 0
+    assert site.entry()["scope"] == "standard"

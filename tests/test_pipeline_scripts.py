@@ -142,3 +142,11 @@ def test_every_text_file_is_utf8():
     for name in names.stdout.splitlines():
         if (REPO / name).is_file():
             (REPO / name).read_text(encoding="utf-8")
+
+
+def test_an_old_damaged_backup_does_not_stop_the_audits(nas):
+    (nas.backups / "a_2020-01-01_10.00_x.tar").write_bytes(b"\0" * 2048)
+    factory.make_backup(nas.backups / "b.tar")
+    assert nas.run(HSA_LIMIT="5") == 30
+    _, payload = nas.published()
+    assert payload["verdict"] != "error"

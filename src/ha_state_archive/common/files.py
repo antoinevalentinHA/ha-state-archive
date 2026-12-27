@@ -12,6 +12,7 @@ from pathlib import Path
 
 MANIFEST_SCHEMA = 1
 _CHUNK = 1024 * 1024
+_DISCARDED_PREFIX = ".discarded-"
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -27,6 +28,26 @@ def atomic_write_text(path: Path, content: str) -> None:
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _fsync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def fsync_tree(root: Path) -> None:
+    """Flush a tree to disk. Needed before a rename presents it as complete, or
+    before its only other copy is deleted: a power cut could otherwise leave
+    empty files behind."""
+    for current, _, names in os.walk(root):
+        for name in names:
+            path = Path(current) / name
+            if not path.is_symlink():
+                _fsync(path)
+        _fsync(Path(current))
 
 
 def sha256_file(path: Path) -> str:
@@ -107,16 +128,18 @@ def free_target(directory: Path, name: str) -> Path:
     return target
 
 
-def move_to_quarantine(source: Path, quarantine_dir: Path, day: str) -> Path:
+def move_to_quarantine(
+    source: Path, quarantine_dir: Path, day: str, *, name: str | None = None
+) -> Path:
     """Move an artifact to `<quarantine>/<day>/` and return its new location.
 
     Across filesystems the copy is completed under a temporary name before
     the source is removed: an interruption never leaves a truncated artifact
-    under its final name, nor removes the only complete copy.
+    under its final name, on either side, nor removes the only complete copy.
     """
     directory = quarantine_dir / day
     directory.mkdir(parents=True, exist_ok=True)
-    target = free_target(directory, source.name)
+    target = free_target(directory, name or source.name)
     try:
         os.rename(source, target)
         return target
@@ -132,10 +155,19 @@ def move_to_quarantine(source: Path, quarantine_dir: Path, day: str) -> Path:
         shutil.copytree(source, partial, symlinks=True)
         if index_tree(source) != index_tree(partial):
             raise OSError(f"copy verification failed: {source}")
+        fsync_tree(partial)
         os.rename(partial, target)
-        shutil.rmtree(source)
+        _fsync(directory)
+        # Hidden first: a half-deleted version must not look like a version.
+        discarded = source.with_name(f"{_DISCARDED_PREFIX}{source.name.lstrip('.')}")
+        if discarded.exists():
+            shutil.rmtree(discarded)
+        os.rename(source, discarded)
+        shutil.rmtree(discarded)
     else:
         shutil.copy2(source, partial, follow_symlinks=False)
+        if not partial.is_symlink():
+            _fsync(partial)
         os.rename(partial, target)
         source.unlink()
     return target

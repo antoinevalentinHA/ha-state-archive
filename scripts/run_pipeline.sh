@@ -50,7 +50,8 @@ set -eu
 #
 #   HSA_PYTHON            Python interpreter. Default: python3
 #
-# Exit codes: 0 audit without anomaly, 30 actionable anomalies, 31 audit
+# Exit codes: 0 audit without anomaly, 4 the same but an older backup could not
+# be extracted, 30 actionable anomalies, 31 audit
 # failure, 75 another extraction is running, other values: extraction or
 # configuration failure.
 # ---------------------------------------------------------------------------
@@ -167,7 +168,9 @@ if [ "$EXTRACT_RC" -eq 75 ]; then
   finish 75
 fi
 
-if [ "$EXTRACT_RC" -ne 0 ]; then
+if [ "$EXTRACT_RC" -eq 4 ]; then
+  log "WARNING: an older backup could not be extracted; the most recent one is audited"
+elif [ "$EXTRACT_RC" -ne 0 ]; then
   log "Pipeline abort: extraction failed"
   # The previous verdict is retained by the broker: leaving it in place would
   # present a broken pipeline as a healthy one.
@@ -230,4 +233,5 @@ case "$AUDIT_RC" in
     ;;
 esac
 
-finish 0
+# 0, or 4 when an older backup failed.
+finish "$EXTRACT_RC"

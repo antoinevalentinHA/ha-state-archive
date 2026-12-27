@@ -34,8 +34,9 @@ versions/
    moved to quarantine.
 4. **Content** — files keep their path relative to the Home Assistant
    configuration directory. `configuration.yaml` is always present.
-5. **Exclusions** — `secrets.yaml` is never present, and the only file of
-   `.storage/` is `core.entity_registry`.
+5. **Exclusions** — files named like credentials (`secrets.yaml` and its copies,
+   private keys, `.env`) are never present, and the only file of a `.storage/`
+   directory is `.storage/core.entity_registry`.
 
 ---
 

@@ -37,8 +37,10 @@ from pathlib import Path
 
 from ha_state_archive.common.files import (
     atomic_write_text,
+    fsync_tree,
     index_tree,
     load_manifest,
+    manifest_path,
     move_to_quarantine,
     sha256_file,
     write_manifest,
@@ -56,6 +58,7 @@ from ha_state_archive.ingestion.scope import (
     STANDARD,
     Scope,
     ScopeError,
+    is_denied,
     load_scope,
 )
 
@@ -63,10 +66,13 @@ from ha_state_archive.ingestion.scope import (
 _REQUIRED_FILE = "configuration.yaml"
 _DATA_PREFIX = "data/"
 _SAMPLE_SIZE = 20
+_REPLACED_PREFIX = ".replaced-"
 
 EXIT_OK = 0
 EXIT_FATAL = 1
 EXIT_BACKUP_FAILED = 3
+# The most recent backup is archived, an older one failed.
+EXIT_OLDER_BACKUP_FAILED = 4
 EXIT_BUSY = 75
 
 
@@ -89,6 +95,7 @@ class ExtractionResult:
         files: dict[str, dict],
         out_of_scope: list[str],
         skipped: list[str],
+        scope: str,
     ) -> None:
         self.status = status
         self.target = target
@@ -97,6 +104,7 @@ class ExtractionResult:
         self.files = files
         self.out_of_scope = out_of_scope
         self.skipped = skipped
+        self.scope = scope
 
 
 # ---------------------------------------------------------------------------
@@ -159,10 +167,13 @@ def _parse_date_from_filename(name: str) -> dt.datetime | None:
     m = re.search(r"(?P<date>\d{4}-\d{2}-\d{2})_(?P<h>\d{2})\.(?P<m>\d{2})", name)
     if not m:
         return None
-    return dt.datetime.strptime(
-        f"{m.group('date')} {m.group('h')}:{m.group('m')}",
-        "%Y-%m-%d %H:%M",
-    )
+    try:
+        return dt.datetime.strptime(
+            f"{m.group('date')} {m.group('h')}:{m.group('m')}",
+            "%Y-%m-%d %H:%M",
+        )
+    except ValueError:
+        return None
 
 
 def _parse_date_arg(value: str | None) -> dt.datetime | None:
@@ -251,6 +262,9 @@ def _list_backups(
     items: list[tuple[Path, dict, dt.datetime]] = []
 
     for backup in backup_dir.glob("*.tar"):
+        if not backup.is_file():
+            _log(f"WARNING: not a file, ignored: {backup.name}")
+            continue
         meta = _read_meta(backup)
         ts = _backup_datetime(backup, meta)
 
@@ -341,8 +355,8 @@ def _write_member(inner: tarfile.TarFile, member: tarfile.TarInfo, path: Path) -
             handle.write(chunk)
             digest.update(chunk)
             size += len(chunk)
-    # Never group/other writable, always readable by the owner.
-    path.chmod((member.mode & 0o755) | 0o600)
+    # Never executable nor group/other writable, always readable by the owner.
+    path.chmod((member.mode & 0o644) | 0o600)
     os.utime(path, (member.mtime, member.mtime))
     return {"sha256": digest.hexdigest(), "size": size}
 
@@ -354,6 +368,7 @@ def _extract_to_staging(
     files: dict[str, dict] = {}
     out_of_scope: list[str] = []
     skipped: list[str] = []
+    denied: list[str] = []
 
     with open_config_tar(backup, hassio_tar) as inner:
         for member in inner:
@@ -363,6 +378,11 @@ def _extract_to_staging(
             relative = name[len(_DATA_PREFIX):]
             if not relative:
                 continue
+            # The path that is checked must be the path that is written:
+            # `./.storage/auth` is `.storage/auth`.
+            parts = safe_parts(relative)
+            if parts is not None:
+                relative = "/".join(parts)
             selected = (
                 scope.keeps_directory(relative) if member.isdir() else scope.selects(relative)
             )
@@ -374,8 +394,14 @@ def _extract_to_staging(
                     and STANDARD.selects(relative)
                 ):
                     out_of_scope.append(relative)
+                elif (
+                    member.isreg()
+                    and relative.endswith((".yaml", ".yml"))
+                    and is_denied(relative)
+                    and parts[-1] not in ("secrets.yaml", "secrets.yml")
+                ):
+                    denied.append(relative)
                 continue
-            parts = safe_parts(relative)
             if parts is None:
                 raise RuntimeError(f"Extraction refused: unsafe path in backup: {member.name!r}")
             path = staging.joinpath(*parts)
@@ -386,6 +412,8 @@ def _extract_to_staging(
             else:
                 # Links and devices could point outside the version.
                 skipped.append(relative)
+    if denied:
+        _log(f"Not archived, named like credentials: {', '.join(sorted(denied)[:5])}")
     return files, out_of_scope, skipped
 
 
@@ -419,6 +447,74 @@ def _report_inline_credentials(staging: Path, files: dict[str, dict]) -> None:
         )
 
 
+def _replace_version(
+    staging: Path, target: Path, record, manifests_dir: Path, quarantine_dir: Path
+) -> None:
+    """Commit `staging` in place of an existing version, which goes to
+    quarantine with its manifest.
+
+    The archive holds a complete version at every step, and an interruption is
+    settled by `_settle_replacements`.
+    """
+    # Refuse before touching anything when the quarantine is unusable.
+    (quarantine_dir / dt.datetime.now().strftime("%Y-%m-%d")).mkdir(parents=True, exist_ok=True)
+
+    aside = target.with_name(_REPLACED_PREFIX + target.name)
+    manifest = manifest_path(manifests_dir, target.name)
+    old_manifest = manifests_dir / aside.name
+    if manifest.exists():
+        atomic_write_text(old_manifest, manifest.read_text(encoding="utf-8"))
+    else:
+        old_manifest.unlink(missing_ok=True)
+
+    target.replace(aside)
+    try:
+        staging.replace(target)
+    except OSError:
+        aside.replace(target)
+        old_manifest.unlink(missing_ok=True)
+        raise
+    record()
+    _quarantine_replaced(aside, manifests_dir, quarantine_dir)
+
+
+def _quarantine_replaced(aside: Path, manifests_dir: Path, quarantine_dir: Path) -> None:
+    named = aside.with_name(aside.name[len(_REPLACED_PREFIX):])
+    moved = move_to_quarantine(
+        aside, quarantine_dir, dt.datetime.now().strftime("%Y-%m-%d"), name=named.name
+    )
+    old_manifest = manifests_dir / aside.name
+    if old_manifest.exists():
+        # Copied rather than renamed: the quarantine may be on another disk.
+        atomic_write_text(
+            moved.with_name(moved.name + ".manifest.json"), old_manifest.read_text(encoding="utf-8")
+        )
+        old_manifest.unlink()
+    _log(f"Previous version moved to quarantine: {moved}")
+
+
+def _settle_replacements(versions_dir: Path, manifests_dir: Path, quarantine_dir: Path) -> None:
+    """Finish, or undo, a replacement interrupted by a crash."""
+    for aside in sorted(versions_dir.glob(_REPLACED_PREFIX + "*")):
+        target = aside.with_name(aside.name[len(_REPLACED_PREFIX):])
+        if os.path.lexists(target):
+            manifest = load_manifest(manifests_dir, target.name)
+            if manifest is not None and manifest["files"] == index_tree(target):
+                _quarantine_replaced(aside, manifests_dir, quarantine_dir)
+                continue
+            # The new version was not recorded: it can be extracted again.
+            unrecorded = target.with_name(".discarded-" + target.name)
+            if unrecorded.exists():
+                shutil.rmtree(unrecorded)
+            target.replace(unrecorded)
+            aside.replace(target)
+            shutil.rmtree(unrecorded)
+        else:
+            aside.replace(target)
+        (manifests_dir / aside.name).unlink(missing_ok=True)
+        _log(f"Interrupted replacement undone, previous version restored: {target.name}")
+
+
 def _extract_backup(
     backup: Path,
     backup_sha: str,
@@ -442,7 +538,9 @@ def _extract_backup(
         ):
             raise RuntimeError(f"Version already extracted: {target}")
         _log(f"Adopting verified version from an interrupted run: {target.name}")
-        present, missing = _top_level_paths(manifest["files"], scope)
+        # The version was made with the scope of that run, not of this one.
+        name = str(manifest.get("scope") or scope.name)
+        present, missing = _top_level_paths(manifest["files"], PROFILES.get(name, STANDARD))
         return ExtractionResult(
             status="partial" if missing else "ok",
             target=target,
@@ -451,6 +549,7 @@ def _extract_backup(
             files=manifest["files"],
             out_of_scope=[],
             skipped=[],
+            scope=name,
         )
 
     staging = temp_dir / f".extract_{target.name}"
@@ -471,23 +570,25 @@ def _extract_backup(
 
         present, missing = _top_level_paths(files, scope)
         _report_inline_credentials(staging, files)
-        write_manifest(
-            manifests_dir,
-            target.name,
-            dict(sorted(files.items())),
-            backup=backup.name,
-            backup_sha256=backup_sha,
-            scope=scope.name,
-        )
+        fsync_tree(staging)
+
+        def record() -> None:
+            write_manifest(
+                manifests_dir,
+                target.name,
+                dict(sorted(files.items())),
+                backup=backup.name,
+                backup_sha256=backup_sha,
+                scope=scope.name,
+            )
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        if os.path.lexists(target):
-            moved = move_to_quarantine(
-                target, quarantine_dir, dt.datetime.now().strftime("%Y-%m-%d")
-            )
-            _log(f"Previous version moved to quarantine: {moved}")
         try:
-            staging.replace(target)
+            if os.path.lexists(target):
+                _replace_version(staging, target, record, manifests_dir, quarantine_dir)
+            else:
+                record()
+                staging.replace(target)
         except OSError as exc:
             if exc.errno == errno.EXDEV:
                 raise RuntimeError(
@@ -520,6 +621,7 @@ def _extract_backup(
         files=files,
         out_of_scope=sorted(out_of_scope),
         skipped=skipped,
+        scope=scope.name,
     )
 
 
@@ -539,6 +641,7 @@ def _state_entry(
     error: str,
     scope: str,
     out_of_scope: list[str] | None = None,
+    skipped: list[str] | None = None,
 ) -> dict:
     return {
         "sha256": backup_sha,
@@ -554,6 +657,7 @@ def _state_entry(
         "scope": scope,
         "out_of_scope_count": len(out_of_scope or []),
         "out_of_scope_sample": (out_of_scope or [])[:_SAMPLE_SIZE],
+        "skipped_links": (skipped or [])[:_SAMPLE_SIZE],
     }
 
 
@@ -575,8 +679,8 @@ def _process(
     quarantine_dir: Path | None = None,
     restore_missing: bool = False,
     stabilization_delay: int = 0,
-) -> tuple[int, int]:
-    """Returns (processed, failed)."""
+) -> tuple[int, int, bool]:
+    """Returns (processed, failed, whether the most recent backup failed)."""
     _check_prerequisites(backup_dir, hassio_tar)
     manifests_dir = manifests_dir or state_path.parent / "manifests"
     quarantine_dir = quarantine_dir or versions_dir / "_quarantine"
@@ -588,11 +692,12 @@ def _process(
 
     if not backups:
         _log("No backups found matching the current filters.")
-        return 0, 0
+        return 0, 0, False
 
     if not dry_run:
         versions_dir.mkdir(parents=True, exist_ok=True)
         temp_dir.mkdir(parents=True, exist_ok=True)
+        _settle_replacements(versions_dir, manifests_dir, quarantine_dir)
 
     candidates: list[tuple[Path, dict]] = []
     for backup, meta in backups:
@@ -623,6 +728,7 @@ def _process(
 
     processed = 0
     failed = 0
+    latest_failed = False
 
     for backup, meta in candidates:
         if backup in unstable:
@@ -639,6 +745,16 @@ def _process(
         backup_sha = ""
         try:
             backup_sha = sha256_file(backup)
+            if any(
+                name != backup.name
+                and entry.get("version_dir") == target_name
+                and entry.get("status") in ("ok", "partial")
+                and entry.get("sha256") != backup_sha
+                for name, entry in state.items()
+            ):
+                # Same name, same minute, no distinct identifier.
+                target_name = f"{target_name}_{backup_sha[:8]}"
+                _log(f"Name already used by another backup, target version: {target_name}")
             result = _extract_backup(
                 backup,
                 backup_sha,
@@ -659,14 +775,16 @@ def _process(
                 extracted_paths=result.extracted_paths,
                 missing_paths=result.missing_paths,
                 error="",
-                scope=scope.name,
+                scope=result.scope,
                 out_of_scope=result.out_of_scope,
+                skipped=result.skipped,
             )
             _save_state(state_path, state)
             processed += 1
 
         except Exception as exc:
             failed += 1
+            latest_failed = latest_failed or backup == backups[-1][0]
             _log(f"Extraction failed: {backup.name}: {exc}")
             previous = state.get(backup.name, {})
             if force and previous.get("status") in ("ok", "partial") and (
@@ -695,7 +813,7 @@ def _process(
     if failed:
         _log(f"Failed extractions: {failed}")
 
-    return processed, failed
+    return processed, failed, latest_failed
 
 
 # ---------------------------------------------------------------------------
@@ -830,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
     state_path = Path(args.state)
     try:
         with _exclusive_run(state_path):
-            _, failed = _process(
+            _, failed, latest_failed = _process(
                 backup_dir=Path(args.backup_dir),
                 versions_dir=Path(args.versions_dir),
                 temp_dir=Path(args.temp_dir),
@@ -855,7 +973,9 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"FATAL: {exc}")
         return EXIT_FATAL
 
-    return EXIT_BACKUP_FAILED if failed else EXIT_OK
+    if latest_failed:
+        return EXIT_BACKUP_FAILED
+    return EXIT_OLDER_BACKUP_FAILED if failed else EXIT_OK
 
 
 if __name__ == "__main__":
