@@ -678,8 +678,8 @@ def _write_verdict_json(
 
     Schema is governed by the MQTT supervision contract (docs/mqtt.md).
     The eight keys required by the payload contract v1.0.0 are always present;
-    analysis_complete, analysed_files, coverage_problems, execution, coverage and
-    integrity are additive.
+    analysis_complete, analysed_files, coverage_problems, execution, coverage,
+    integrity and other_unresolved_includes are additive.
 
     The audited_version is derived from the ha_root directory name,
     which follows the versioned directory naming convention of the ingestion
@@ -716,6 +716,12 @@ def _write_verdict_json(
         "execution": "succeeded",
         "coverage": audit.coverage,
         "integrity": audit.integrity,
+        # Without effect on this audit, but never silent: a stricter consumer may
+        # refuse to conclude on them.
+        "other_unresolved_includes": sorted({
+            p.path.relative_to(ha_root).as_posix() if p.path.is_relative_to(ha_root) else str(p.path)
+            for p in audit.other_problems
+        }),
     }
 
     atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))

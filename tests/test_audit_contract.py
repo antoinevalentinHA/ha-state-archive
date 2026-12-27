@@ -266,6 +266,7 @@ def test_missing_include_is_never_silent(ha):
     assert (verdict["execution"], verdict["coverage"], verdict["integrity"]) == (
         "succeeded", "partial", "undetermined")
     assert "integrity is high" not in text and "logger.yaml" in text
+    assert verdict["other_unresolved_includes"] == ["logger.yaml"]
 
 
 def test_a_partial_audit_still_reports_what_it_found(ha):

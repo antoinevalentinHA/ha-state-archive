@@ -79,6 +79,7 @@ Published since engine 1.2.0. Consumers must accept their absence.
 | `execution` | string | `succeeded` when the audit ran to its end |
 | `coverage` | string | `complete` or `partial` |
 | `integrity` | string | `sound`, `anomalies` or `undetermined` |
+| `other_unresolved_includes` | list of strings | Missing includes of integrations this audit does not analyse, `logger` for example. They do not change the verdict |
 
 `integrity` is `sound` only after a complete audit. See `docs/audit.md`.
 

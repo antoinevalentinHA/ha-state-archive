@@ -28,7 +28,7 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `ingestion`: `--profile standard` for any configuration layout, `--scope` for a custom one. `secrets.yaml` and credential stores are excluded in every case. Files left out of the archive are reported.
 - `ingestion`: `--restore-missing`, `--stabilization-delay`, `--manifests-dir`, `--quarantine-dir`, `HASSIO_PASSWORD_FILE`, and a warning when clear-text credentials are archived.
 - `ingestion`: limits on the number and size of files and on the free space (`--max-files`, `--max-file-size`, `--max-total-size`), and a warning when a value of `secrets.yaml` is copied in an archived file.
-- `audit`: `execution`, `coverage` and `integrity` fields in the verdict.
+- `audit`: `execution`, `coverage`, `integrity` and `other_unresolved_includes` fields in the verdict.
 - `ha-state-verify`: integrity manifests and verification of archived versions.
 - `diff`: `--compare` for any two versions, without release tags.
 - `audit`: analysis coverage, in the report and in the verdict (`analysis_complete`, `analysed_files`, `coverage_problems`).

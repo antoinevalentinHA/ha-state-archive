@@ -246,6 +246,8 @@ The verdict JSON includes:
 - `report_path`
 - `analysis_complete`, `analysed_files`, `coverage_problems` (engine 1.2.0 and later)
 - `execution`, `coverage`, `integrity` (engine 1.2.0 and later), see below
+- `other_unresolved_includes`: missing includes without effect on this audit, for
+  consumers that want to be stricter
 
 ### Three separate questions
 

@@ -9,5 +9,9 @@
   "report_path": "/reports/latest.md",
   "analysis_complete": true,
   "analysed_files": 42,
-  "coverage_problems": 0
+  "coverage_problems": 0,
+  "execution": "succeeded",
+  "coverage": "complete",
+  "integrity": "sound",
+  "other_unresolved_includes": []
 }
