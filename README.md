@@ -324,6 +324,7 @@ See `docs/synology_dsm.md` for the full variable reference and deployment guide.
 - [Archive corpus contract](docs/corpus_contract.md)
 - [Sensitive data](docs/sensitive_data.md)
 - [Recovery](docs/recovery.md)
+- [Plan for 1.0](docs/plan_1_0.md)
 
 ---
 
