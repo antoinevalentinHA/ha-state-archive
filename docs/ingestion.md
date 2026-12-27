@@ -229,6 +229,7 @@ ha-state-extract \
 | `--hassio-tar` | No | `hassio-tar` compatible binary. Default: native decryption |
 | `--profile NAME` | No | `numbered` (default) or `standard` |
 | `--scope FILE` | No | Custom scope, replaces `--profile` |
+| `--latest-version-file` | No | Receives the name of the version made from the most recent backup, for the audit. Absent when that backup has no version |
 | `--manifests-dir` | No | Integrity manifests. Default: `manifests` next to the state file |
 | `--quarantine-dir` | No | Where `--force` moves replaced versions. Default: `<versions-dir>/_quarantine` |
 | `--stabilization-delay N` | No | Postpone backups that change during N seconds. Default: 0 |

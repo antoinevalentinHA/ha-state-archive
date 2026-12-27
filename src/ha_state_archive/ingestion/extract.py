@@ -302,7 +302,13 @@ def _list_backups(
 
         items.append((backup, meta, ts))
 
-    items.sort(key=lambda x: x[2])
+    # A backup dated in the future (wrong clock) must not remain the most
+    # recent one for years, and hide those that follow.
+    horizon = dt.datetime.now(tz=items[0][2].tzinfo if items else None) + dt.timedelta(days=1)
+    for backup, _, ts in items:
+        if ts > horizon:
+            _log(f"WARNING: dated in the future, never taken as the most recent: {backup.name}")
+    items.sort(key=lambda x: (x[2] <= horizon, x[2]))
 
     if limit is not None and limit > 0:
         items = items[-limit:]
@@ -392,8 +398,9 @@ def _write_member(inner: tarfile.TarFile, member: tarfile.TarInfo, path: Path) -
 
 def _extract_to_staging(
     backup: Path, staging: Path, hassio_tar: Path | None, scope: Scope, limits: Limits
-) -> tuple[dict[str, dict], list[str], list[str]]:
-    """Fill `staging`. Returns (files, out-of-scope YAML files, skipped links)."""
+) -> tuple[dict[str, dict], list[str], list[str], list[str]]:
+    """Fill `staging`. Returns (files, out-of-scope YAML files, skipped links,
+    configuration files left out although the scope covers them)."""
     files: dict[str, dict] = {}
     out_of_scope: list[str] = []
     skipped: list[str] = []
@@ -457,7 +464,11 @@ def _extract_to_staging(
     if denied:
         _log(f"Not archived, named like credentials: {', '.join(sorted(denied)[:5])}")
     _report_copied_secrets(staging, files, secrets)
-    return files, out_of_scope, skipped
+    # What a consumer of the version must know it cannot see.
+    not_archived = sorted(
+        {*denied, *(name for name in skipped if name.endswith((".yaml", ".yml")))}
+    )
+    return files, out_of_scope, skipped, not_archived
 
 
 def _top_level_paths(files: dict[str, dict], scope: Scope) -> tuple[list[str], list[str]]:
@@ -621,7 +632,7 @@ def _extract_backup(
     try:
         _log(f"Extracting: {backup.name} -> {staging.name}")
         before = backup.stat()
-        files, out_of_scope, skipped = _extract_to_staging(
+        files, out_of_scope, skipped, not_archived = _extract_to_staging(
             backup, staging, hassio_tar, scope, limits
         )
         after = backup.stat()
@@ -643,6 +654,7 @@ def _extract_backup(
                 backup=backup.name,
                 backup_sha256=backup_sha,
                 scope=scope.name,
+                **({"not_archived": not_archived} if not_archived else {}),
             )
 
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -760,8 +772,12 @@ def _process(
     restore_missing: bool = False,
     stabilization_delay: int = 0,
     limits: Limits = Limits(),
+    latest_version_file: Path | None = None,
 ) -> tuple[int, int, bool]:
     """Returns (processed, failed, whether the most recent backup failed)."""
+    if latest_version_file:
+        latest_version_file.parent.mkdir(parents=True, exist_ok=True)
+        latest_version_file.unlink(missing_ok=True)
     _check_prerequisites(backup_dir, hassio_tar)
     manifests_dir = manifests_dir or state_path.parent / "manifests"
     quarantine_dir = quarantine_dir or versions_dir / "_quarantine"
@@ -914,6 +930,17 @@ def _process(
             if not continue_on_error:
                 raise
 
+    if latest_version_file:
+        entry = state.get(backups[-1][0].name, {})
+        version = str(entry.get("version_dir") or "")
+        # A backup being rewritten, refused or not yet read has no version of
+        # its present content: an earlier one is not presented as the latest.
+        current = not latest_failed and backups[-1][0] not in unstable
+        if current and entry.get("status") in ("ok", "partial") and (versions_dir / version).is_dir():
+            atomic_write_text(latest_version_file, version + "\n")
+        else:
+            _log(f"WARNING: the most recent backup has no version: {backups[-1][0].name}")
+
     if not processed and not failed:
         _log("No new backups to process.")
 
@@ -1039,6 +1066,14 @@ def main(argv: list[str] | None = None) -> int:
             option, type=int, default=default, metavar="N", help=f"{text} Default: {default}."
         )
     parser.add_argument(
+        "--latest-version-file",
+        metavar="FILE",
+        help=(
+            "Write the name of the version made from the most recent backup. The file is "
+            "removed first, and stays absent when that backup has no version."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="List candidates without performing any extraction.",
@@ -1080,6 +1115,9 @@ def main(argv: list[str] | None = None) -> int:
                 quarantine_dir=Path(args.quarantine_dir) if args.quarantine_dir else None,
                 restore_missing=args.restore_missing,
                 stabilization_delay=args.stabilization_delay,
+                latest_version_file=(
+                    Path(args.latest_version_file) if args.latest_version_file else None
+                ),
                 limits=Limits(
                     args.max_files, args.max_file_size * _MIB, args.max_total_size * _MIB
                 ),

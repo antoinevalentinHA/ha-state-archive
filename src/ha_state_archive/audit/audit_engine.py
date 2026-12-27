@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from ha_state_archive.audit.declaration_extractor import (
+    ENTITY_DOMAINS,
     LEGACY_TEMPLATE_KEYS,
     NAMED_HELPERS,
     RUNTIME_YAML_AUTHORITY,
@@ -26,14 +27,14 @@ from ha_state_archive.audit.reference_extractor import (
     ReferenceResult,
 )
 from ha_state_archive.audit.registry_reader import EntityRecord, RegistryReaderError
-from ha_state_archive.common.files import atomic_write_text
+from ha_state_archive.common.files import atomic_write_text, load_manifest
 
 
 # ---------------------------------------------------------------------------
 # V1 metadata
 # ---------------------------------------------------------------------------
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 # 1.0.0 = first frozen NAS CLI release.
 # 1.1.0 = canonical resolution pipeline, legacy platforms recognised.
 # 1.1.1 = multiple authority classes (registry / runtime_yaml),
@@ -43,6 +44,10 @@ __version__ = "1.2.0"
 # 1.2.0 = domains deduced from the include graph (any layout), explicit
 #         analysis coverage, unregistered entities no longer reported broken.
 
+# 1.2.1 = every included file is opened, files left out of the archive and
+#         directories that cannot be read are reported, nothing analysed
+#         proves nothing.
+
 # Present in every Home Assistant instance, never in the registry.
 _BUILTIN_ENTITIES = frozenset({"sun.sun", "zone.home"})
 
@@ -51,6 +56,9 @@ _BUILTIN_ENTITIES = frozenset({"sun.sun", "zone.home"})
 _ANALYSED_DOMAINS = frozenset({
     *NAMED_HELPERS, *LEGACY_TEMPLATE_KEYS, "automation", "group", "mqtt", "packages",
     "scene", "script", "template", "utility_meter", "zone",
+    # May hold every package.
+    "homeassistant",
+    *ENTITY_DOMAINS,
 })
 
 
@@ -84,7 +92,15 @@ def _load_audit_config(config_path: Path) -> dict:
         raise AuditConfigError(
             f"{config_path}: 'ui_managed_domains' accepts only: {', '.join(NAMED_HELPERS)}"
         )
-    for key in sorted(set(map(str, data)) - {"system_entities", "ui_managed_domains", "coverage_gaps"}):
+    strict = data.get("helpers_declared_in_yaml", False)
+    if not isinstance(strict, bool):
+        raise AuditConfigError(f"{config_path}: 'helpers_declared_in_yaml' must be true or false")
+    if strict and managed:
+        raise AuditConfigError(
+            f"{config_path}: 'helpers_declared_in_yaml' contradicts 'ui_managed_domains'"
+        )
+    known = {"system_entities", "ui_managed_domains", "helpers_declared_in_yaml", "coverage_gaps"}
+    for key in sorted(set(map(str, data)) - known):
         print(f"WARNING: unknown key ignored in {config_path}: {key}", file=sys.stderr)
     return data
 
@@ -151,14 +167,12 @@ class AuditResult:
     coverage_problems: list[Problem] = field(default_factory=list)
     # Other unresolved includes, for information.
     other_problems: list[Problem] = field(default_factory=list)
+    # False when no analysed integration holds anything in YAML.
+    analysed_anything: bool = True
 
     @property
     def analysis_complete(self) -> bool:
         return not self.coverage_problems
-
-    @property
-    def analysed_anything(self) -> bool:
-        return bool(self.stats.get("declared_high_unique") or self.stats.get("references_static"))
 
     @property
     def coverage(self) -> str:
@@ -170,7 +184,8 @@ class AuditResult:
         """What can be concluded. Only a complete audit proves anything sound."""
         if self.anomalies:
             return "anomalies"
-        return "sound" if self.coverage == "complete" else "undetermined"
+        proven = self.analysis_complete and self.analysed_anything
+        return "sound" if proven else "undetermined"
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +520,13 @@ def _check_yaml_sources(
 ) -> None:
     """Files that cannot be read, keys silently lost, syntax no longer loaded."""
     config.read_everything()
-    for problem in config.problems:
+    result.analysed_anything = bool(config.filled & (_ANALYSED_DOMAINS - {"homeassistant"}))
+    seen = set()
+    # A file included by several integrations counts once, for the one that matters.
+    for problem in sorted(config.problems, key=lambda p: p.domain not in _ANALYSED_DOMAINS):
+        if (problem.kind, problem.path) in seen:
+            continue
+        seen.add((problem.kind, problem.path))
         relevant = problem.kind == "unreadable" or problem.domain in _ANALYSED_DOMAINS
         (result.coverage_problems if relevant else result.other_problems).append(problem)
         if problem.kind == "unreadable":
@@ -566,7 +587,10 @@ def run_audit(
     ui_managed = frozenset(map(str, audit_config.get("ui_managed_domains") or []))
     if configuration is not None:
         _check_yaml_sources(configuration, extraction, result)
-        ui_managed |= set(NAMED_HELPERS) - configuration.domains()
+        # Unless the user says that YAML is the reference: a helper domain that
+        # disappears from it is then an anomaly.
+        if not audit_config.get("helpers_declared_in_yaml"):
+            ui_managed |= set(NAMED_HELPERS) - configuration.domains()
 
     registry_local_idx, registry_local_dups = _registry_index(registry_local_records)
     declared_idx = _declared_high_index(extraction)
@@ -762,7 +786,7 @@ def _render_report(
         )
     elif not audit.analysed_anything:
         lines.append(
-            "**Nothing to analyse.** No entity declaration or reference was found in YAML. "
+            "**Nothing to analyse.** No automation, helper or entity was found in YAML. "
             "Automations and helpers stored outside YAML are not covered by this audit."
         )
     else:
@@ -929,6 +953,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Output path for the generated Markdown report.",
     )
     parser.add_argument(
+        "--manifests-dir",
+        type=Path,
+        help=(
+            "Integrity manifests. They name the configuration files that were deliberately "
+            "not archived, and that the audit therefore cannot see."
+        ),
+    )
+    parser.add_argument(
         "--verdict-json",
         required=False,
         type=Path,
@@ -965,7 +997,8 @@ def main(argv: list[str] | None = None) -> int:
         registry_local = load_registry_entities(registry_path, local_only=True)
         registry_all = load_registry_entities(registry_path, local_only=False)
 
-        configuration = Configuration(ha_root)
+        manifest = load_manifest(args.manifests_dir, ha_root.name) if args.manifests_dir else None
+        configuration = Configuration(ha_root, (manifest or {}).get("not_archived") or ())
         extraction = extract_declarations(configuration)
         ref_result = extract_references(configuration)
 
@@ -1027,7 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
 
     except SystemExit:
         raise
-    except (AuditConfigError, IncludeResolverError, RegistryReaderError) as exc:
+    except (AuditConfigError, IncludeResolverError, RegistryReaderError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:

@@ -180,12 +180,28 @@ system_entities:
 
 # Helper domains declared both in YAML and in the user interface.
 ui_managed_domains: [input_boolean]
+
+# Or: every helper is declared in YAML. A domain that disappears from the
+# configuration is then an anomaly, not a move to the user interface.
+# helpers_declared_in_yaml: true
 ```
 
 A helper domain that YAML does not declare at all is considered managed from the
 user interface without any setting. When YAML declares some helpers of a domain,
 the others are reported as `registry_not_declared`, unless the domain is listed
 in `ui_managed_domains`.
+
+### What `ok` does not say
+
+- Files that the ingestion left out, because their name announces credentials or
+  because they are links, are known only with `--manifests-dir`. Give it: an
+  included directory that lacks one of them then makes the audit partial.
+- References are searched in automations, scripts, scenes, groups, templates and
+  entity platforms. The `source` of a `utility_meter`, an `alert` and dashboards
+  are read, not checked.
+- An entity that is disabled in Home Assistant is in the registry, and counts as
+  existing.
+- An included file emptied by mistake is valid YAML that declares nothing.
 
 Declare in `system_entities` what you know to be legitimate, not what you want
 to silence.
@@ -230,7 +246,7 @@ Verdict values:
 | Verdict | Condition |
 |---|---|
 | `ok` | Zero actionable anomalies, and the analysis is complete |
-| `unknown` | Zero actionable anomalies, but the analysis is incomplete |
+| `unknown` | Zero actionable anomalies, but the analysis is incomplete, or there was nothing to analyse |
 | `critical` | At least one P0 anomaly |
 | `degraded` | Anomalies present, none at P0 |
 

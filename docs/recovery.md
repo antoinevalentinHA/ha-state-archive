@@ -38,7 +38,7 @@ ha-state-verify --versions-dir versions --manifests-dir state/manifests
 | `0` | Every version is verified |
 | `1` | Invalid input |
 | `4` | At least one version is altered |
-| `5` | At least one version has no manifest |
+| `5` | At least one version has no manifest, or there is no version |
 
 `--record-missing` records a manifest for versions without one. It does not prove
 what they contained before that day, only that they do not change afterwards. An

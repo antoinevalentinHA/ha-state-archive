@@ -52,7 +52,7 @@ set -eu
 #
 # Exit codes: 0 audit without anomaly, 4 the same but an older backup could not
 # be extracted, 30 actionable anomalies, 40 audit that could not conclude, 31 audit
-# failure, 75 another extraction is running, other values: extraction or
+# failure, 75 another run is in progress, other values: extraction or
 # configuration failure.
 # ---------------------------------------------------------------------------
 
@@ -135,6 +135,19 @@ VERDICT_PATH="$VERDICT_DIR/latest.verdict.json"
 
 log "=== PIPELINE START ==="
 
+# The whole run, not the extraction alone: a slower run must not publish an
+# older verdict last. Released by the kernel, whatever happens.
+if command -v flock > /dev/null 2>&1; then
+  exec 9> "$STATE_FILE.pipeline.lock"
+  if ! flock -n 9; then
+    log "Pipeline postponed: another pipeline is running"
+    finish 75
+  fi
+fi
+
+LATEST_FILE="$STATE_FILE.latest"
+MANIFESTS_DIR="$(dirname "$STATE_FILE")/manifests"
+
 # --- Ingestion --------------------------------------------------------------
 
 set -- \
@@ -143,7 +156,8 @@ set -- \
   --temp-dir     "$TEMP_DIR"     \
   --state        "$STATE_FILE"   \
   --limit        "$LIMIT"        \
-  --stabilization-delay "$STABILIZATION_DELAY"
+  --stabilization-delay "$STABILIZATION_DELAY" \
+  --latest-version-file "$LATEST_FILE"
 
 if [ -n "$SCOPE_FILE" ]; then
   set -- "$@" --scope "$SCOPE_FILE"
@@ -178,19 +192,15 @@ elif [ "$EXTRACT_RC" -ne 0 ]; then
   finish "$EXTRACT_RC"
 fi
 
-# Resolve the latest version. Only names following the ingestion contract are
-# considered: NAS metadata such as @eaDir must not be audited.
-LC_ALL=C
-export LC_ALL
+# The version made from the most recent backup, named by the extraction. The
+# last directory would do for an older one when that backup has no version.
 LATEST_VERSION=""
-for CANDIDATE in "$VERSIONS_DIR"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]*; do
-  if [ -d "$CANDIDATE" ]; then
-    LATEST_VERSION="${CANDIDATE##*/}"
-  fi
-done
+if [ -f "$LATEST_FILE" ]; then
+  LATEST_VERSION="$(cat "$LATEST_FILE")"
+fi
 
 if [ -z "$LATEST_VERSION" ]; then
-  log "Pipeline abort: no version found after extraction"
+  log "Pipeline abort: no version of the most recent backup"
   publish --error-reason no_version_available
   finish 1
 fi
@@ -202,7 +212,8 @@ log "Auditing version: $LATEST_VERSION"
 set -- \
   --ha-root      "$VERSIONS_DIR/$LATEST_VERSION" \
   --report       "$REPORT_PATH"  \
-  --verdict-json "$VERDICT_PATH"
+  --verdict-json "$VERDICT_PATH" \
+  --manifests-dir "$MANIFESTS_DIR"
 
 if [ -n "$AUDIT_CONFIG" ]; then
   set -- "$@" --config "$AUDIT_CONFIG"

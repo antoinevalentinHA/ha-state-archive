@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -159,3 +161,67 @@ def test_an_old_damaged_backup_does_not_stop_the_audits(nas):
     assert nas.run(HSA_LIMIT="5") == 30
     _, payload = nas.published()
     assert payload["verdict"] != "error"
+
+
+# --- never an older verdict in place of the latest one ------------------------
+
+def older_then_newer(nas) -> str:
+    factory.make_backup(nas.backups / "a.tar", date="2026-11-01T00:00:00", slug="old")
+    assert nas.run() == 30
+    factory.make_backup(nas.backups / "b.tar")
+    assert nas.run() == 30
+    return VERSION
+
+
+def refused(nas) -> None:
+    nas.record.unlink()
+    assert nas.run() not in (0, 30, 40)
+    assert nas.published()[1]["error_reason"] == "no_version_available"
+
+
+def test_a_lost_latest_version_is_not_replaced_by_the_previous_one(nas):
+    shutil.rmtree(nas.base / "versions" / older_then_newer(nas))
+    refused(nas)
+
+
+def test_an_unmounted_backup_directory_is_not_a_success(nas):
+    older_then_newer(nas)
+    for backup in nas.backups.iterdir():
+        backup.unlink()
+    refused(nas)
+
+
+def test_the_latest_of_the_same_minute_is_audited(nas):
+    factory.make_backup(nas.backups / "a.tar", date="2026-12-01T04:45:10+01:00", name="Zzz")
+    factory.make_backup(nas.backups / "b.tar", date="2026-12-01T04:45:50+01:00", name="Aaa", slug="x")
+    nas.run(HSA_LIMIT="5")
+    assert "Aaa" in nas.published()[1]["audited_version"]
+
+
+def test_a_date_in_the_future_does_not_hide_later_backups(nas):
+    factory.make_backup(nas.backups / "a.tar", date="2099-01-01T00:00:00", slug="wrong")
+    nas.run()
+    factory.make_backup(nas.backups / "b.tar", date="2025-12-01T04:45:00+01:00")
+    nas.run()
+    assert nas.published()[1]["audited_version"].startswith("2025-12-01")
+
+
+def test_two_pipelines_do_not_overlap(nas):
+    factory.make_backup(nas.backups / "b.tar")
+    nas.run()
+    nas.record.unlink()
+    with (nas.base / "state" / "processed_backups.json.pipeline.lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        assert nas.run() == 75
+    assert not nas.record.exists()
+
+
+def test_a_file_left_out_of_the_archive_is_not_ignored(nas):
+    factory.make_backup(nas.backups / "b.tar", {
+        "configuration.yaml": "automation: !include_dir_merge_list automations\n"
+                              "scene:\n  - name: a\n    entities:\n      sun.sun: on\n",
+        "automations/secrets_rotation.yaml": "- triggers: []\n",
+        "automations/a.yaml": "- triggers: []\n",
+        ".storage/core.entity_registry": factory.STANDARD_LAYOUT[".storage/core.entity_registry"]})
+    assert nas.run() == 40
+    assert nas.published()[1]["coverage"] == "partial"

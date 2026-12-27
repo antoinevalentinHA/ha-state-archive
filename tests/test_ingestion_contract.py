@@ -376,7 +376,7 @@ def test_a_lost_version_is_not_mistaken_for_a_retired_one(replaced, capsys):
     assert replaced.run() == 0
     assert "purged, or lost" in capsys.readouterr().out
     assert "retired" not in replaced.entry()
-    assert verify(replaced) == 0
+    assert verify(replaced) == 5  # an empty archive proves nothing
     assert f"ABSENT      {VERSION}" in capsys.readouterr().out
 
 

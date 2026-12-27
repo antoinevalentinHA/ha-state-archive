@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -281,6 +282,51 @@ def test_a_file_that_no_check_uses_must_still_be_readable(ha):
     code, anomalies, _, verdict, _ = ha.audit()
     assert code == 30 and anomalies == {("unreadable_yaml", "custom/bad.yaml")}
     assert verdict["coverage"] == "partial"
+
+
+@pytest.mark.parametrize("text", ["", "homeassistant:\n  name: x\n", "automation: !include a.yaml\n"])
+def test_nothing_to_analyse_proves_nothing(ha, text):
+    ha.write("configuration.yaml", text)
+    ha.write("a.yaml", "[]\n")
+    code, _, _, verdict, _ = ha.audit()
+    assert (code, verdict["verdict"], verdict["integrity"]) == (40, "unknown", "undetermined")
+
+
+@pytest.mark.parametrize("text", [
+    "homeassistant: !include gone.yaml\n",
+    "climate: !include gone.yaml\n",
+    "logger: !include gone.yaml\nlight: !include gone.yaml\n",
+    "light: !include gone.yaml\nlogger: !include gone.yaml\n",
+])
+def test_a_missing_include_that_matters_is_never_ok(ha, text):
+    ha.write("configuration.yaml", text + "input_boolean:\n  holiday:\n")
+    ha.registry(("input_boolean.holiday", "input_boolean"))
+    code, _, _, verdict, _ = ha.audit()
+    assert code == 40 and verdict["coverage_problems"] == 1
+
+
+def test_a_helper_domain_that_disappears_is_an_anomaly_when_yaml_is_the_reference(ha):
+    ha.write("configuration.yaml", "script:\n  a:\n    sequence: []\n")
+    ha.registry(("input_boolean.holiday", "input_boolean"))
+    assert ha.audit()[0] == 0
+    code, anomalies, _, _, _ = ha.audit("helpers_declared_in_yaml: true\n")
+    assert code == 30 and ("registry_not_declared", "input_boolean.holiday") in anomalies
+    assert ha.audit("helpers_declared_in_yaml: 1\n")[0] == 1
+
+
+def test_an_unreadable_directory_is_not_an_empty_one(ha, monkeypatch):
+    ha.write("configuration.yaml", "automation: !include_dir_merge_list auto\n"
+             "input_boolean:\n  holiday:\n")
+    ha.registry(("input_boolean.holiday", "input_boolean"))
+    ha.write("auto/deep/a.yaml", "[]\n")
+    real = os.scandir
+    def refuse(path):
+        if str(path).endswith("deep"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", refuse)
+    code, _, _, verdict, _ = ha.audit()
+    assert code == 40 and verdict["coverage"] == "partial"
 
 
 def test_a_partial_audit_still_reports_what_it_found(ha):

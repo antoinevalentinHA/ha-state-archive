@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Verify archived versions against their integrity manifests.",
         epilog=(
             "Exit codes: 0 all verified, 1 invalid input, 4 at least one version altered, "
-            "5 at least one version without manifest."
+            "5 at least one version without manifest, or no version at all."
         ),
     )
     parser.add_argument("--versions-dir", required=True, type=Path)
@@ -112,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if altered:
         return EXIT_ALTERED
-    return EXIT_UNVERIFIED if unverified else EXIT_OK
+    # An empty archive proves nothing.
+    return EXIT_UNVERIFIED if unverified or not verified else EXIT_OK
 
 
 if __name__ == "__main__":

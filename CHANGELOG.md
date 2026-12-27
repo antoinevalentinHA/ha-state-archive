@@ -32,6 +32,11 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `ha-state-verify`: integrity manifests and verification of archived versions.
 - `diff`: `--compare` for any two versions, without release tags.
 - `audit`: analysis coverage, in the report and in the verdict (`analysis_complete`, `analysed_files`, `coverage_problems`).
+- `audit`: an audit that found nothing to analyse concluded `ok`. It is now `unknown`.
+- `audit`: `--manifests-dir` tells which included files were left out of the archive: the audit is then partial. Unreadable directories, `homeassistant:` and entity platform includes count too.
+- `audit`: `helpers_declared_in_yaml` makes the disappearance of a helper domain an anomaly.
+- `mqtt`: a verdict file that contradicts the exit code, or is dated in the future, is no longer published.
+- `scripts/run_pipeline.sh`: the version audited is that of the most recent backup, or none. An empty or unmounted backup directory, a lost version or a wrong date republished an older verdict as new. Two pipelines no longer overlap.
 - `audit`: every included file is opened, even when no check uses it; an unreadable one can no longer hide behind a complete audit.
 - `audit`: `unreadable_yaml` anomaly; `unregistered_entity_reference`, `ui_managed_helper`, `removed_template_syntax` and `duplicate_yaml_key` observations; `ui_managed_domains` setting. `--config` is optional.
 - `mqtt`: TLS, error verdicts sent when the extraction fails.

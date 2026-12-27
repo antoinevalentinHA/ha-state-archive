@@ -40,7 +40,7 @@ Example payload:
 ```json
 {
   "contract_version": "1.0.0",
-  "engine_version": "1.2.0",
+  "engine_version": "1.2.1",
   "published_at": "2026-01-01T00:00:00Z",
   "audited_version": "2026-01-01_00-00_HomeAssistant",
   "verdict": "ok",
@@ -241,10 +241,10 @@ Example:
 |---|---|
 | `verdict_json_missing` | Verdict JSON file is missing |
 | `verdict_json_malformed` | Verdict JSON is invalid or incomplete |
-| `verdict_json_stale` | Verdict JSON is too old in strict freshness mode |
+| `verdict_json_stale` | Verdict JSON is too old in strict freshness mode, or belongs to another run |
 | `audit_engine_unexpected_exit_code` | Audit command returned an unexpected exit code |
 | `extraction_failed` | The pipeline could not extract the backup, no audit was run |
-| `no_version_available` | The archive holds no version to audit |
+| `no_version_available` | The most recent backup has no version to audit, or there is no backup |
 
 The last two are sent by the pipeline with `--error-reason`, instead of
 `--verdict-json` and `--audit-rc`. Messages are retained by the broker: without

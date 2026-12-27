@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 
+import pytest
+
 from ha_state_archive.audit.audit_engine import AuditAnomaly, AuditResult, _write_verdict_json
+from ha_state_archive.mqtt import publish_audit_mqtt
 from ha_state_archive.mqtt.publish_audit_mqtt import read_verdict_json
 
 REQUIRED_VERDICT_KEYS = {
@@ -109,3 +114,12 @@ def test_v6_read_verdict_json_rejects_unknown_verdict_value(tmp_path):
     assert data is None
     assert present is True
     assert valid is False
+
+
+@pytest.mark.parametrize("code,verdict,age", [
+    (30, "ok", 0), (40, "ok", 0), (0, "critical", 0), (0, "unknown", 0), (0, "ok", -3600)])
+def test_the_verdict_of_another_run_is_not_published(tmp_path, code, verdict, age):
+    path = _write_json(tmp_path / "verdict.json", _valid_payload(verdict=verdict))
+    os.utime(path, (time.time() - age,) * 2)
+    payload = json.loads(publish_audit_mqtt.decide_payload(str(path), code, True)[0])
+    assert (payload["verdict"], payload["error_reason"]) == ("error", "verdict_json_stale")

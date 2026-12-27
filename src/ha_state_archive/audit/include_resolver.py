@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -155,11 +155,13 @@ def load_document(path: Path) -> Document:
 class Configuration:
     """The effective configuration, with the origin file of every value."""
 
-    def __init__(self, ha_root: Path) -> None:
+    def __init__(self, ha_root: Path, not_archived: Iterable[str] = ()) -> None:
         self.root = ha_root.resolve()
+        self.not_archived = [self.root / name for name in not_archived]
         self.documents: dict[Path, Document] = {}
-        self._problems: dict[tuple[str, Path], Problem] = {}
+        self._problems: dict[tuple[str, Path, str], Problem] = {}
         self.sections: list[Section] = []
+        self.filled: set[str] = set()  # domains holding something, see read_everything
 
         main = self.root / "configuration.yaml"
         document = self._document(main)
@@ -255,7 +257,10 @@ class Configuration:
             for _, data, origin in self.open(value, file, domain):
                 self.guard(origin, stack)
                 self._visit(data, origin, domain, (*stack, origin))
-        elif isinstance(value, dict):
+            return
+        if value:
+            self.filled.add(domain)
+        if isinstance(value, dict):
             for body in value.values():
                 self._visit(body, file, domain, stack)
         elif isinstance(value, list):
@@ -270,11 +275,18 @@ class Configuration:
         return self.documents[path]
 
     def _problem(self, kind: str, path: Path, domain: str, detail: str) -> None:
-        self._problems.setdefault((kind, path), Problem(kind, path, domain, detail))
+        self._problems.setdefault((kind, path, domain), Problem(kind, path, domain, detail))
 
     def _yaml_files(self, directory: Path, domain: str) -> list[Path]:
         found = []
-        for current, dirs, names in os.walk(directory):
+
+        def unread(error: OSError) -> None:
+            self._problem("unread_directory", Path(error.filename), domain, str(error.strerror))
+
+        for path in self.not_archived:
+            if path.is_relative_to(directory) and not os.path.lexists(path):
+                self._problem("not_archived", path, domain, "left out of the archive")
+        for current, dirs, names in os.walk(directory, onerror=unread):
             dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             for name in sorted(names):
                 if name.startswith(".") or not name.endswith(".yaml") or name == "secrets.yaml":

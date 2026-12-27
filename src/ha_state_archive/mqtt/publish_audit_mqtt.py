@@ -31,7 +31,8 @@ MQTT_KEEPALIVE_SECONDS = 30
 MQTT_CONNECT_TIMEOUT_SECONDS = 10
 MQTT_PUBLISH_TIMEOUT_SECONDS = 10
 # 40: the audit ran, but could not conclude. The verdict is `unknown`.
-VALID_AUDIT_RETURN_CODES = (0, 30, 40)
+VERDICTS_BY_RETURN_CODE = {0: ("ok",), 30: ("degraded", "critical"), 40: ("unknown",)}
+VALID_AUDIT_RETURN_CODES = tuple(VERDICTS_BY_RETURN_CODE)
 
 
 def log_error(message: str) -> None:
@@ -298,10 +299,21 @@ def decide_payload(
             "error/verdict_json_malformed",
         )
 
+    if data["verdict"] not in VERDICTS_BY_RETURN_CODE[audit_return_code]:
+        # The file of another run: this one could not write its own.
+        return (
+            build_error_payload(
+                reason="verdict_json_stale",
+                detail=f"exit_code={audit_return_code}, verdict={data['verdict']}",
+            ),
+            "error/verdict_json_stale(verdict does not match the exit code)",
+        )
+
     if strict_freshness:
         age_seconds = int(time.time()) - mtime
 
-        if age_seconds > STRICT_FRESHNESS_SECONDS:
+        # A date in the future says nothing about the age.
+        if age_seconds > STRICT_FRESHNESS_SECONDS or age_seconds < -60:
             return (
                 build_error_payload(
                     reason="verdict_json_stale",
