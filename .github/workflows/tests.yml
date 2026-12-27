@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  tests:
+  python:
     runs-on: ubuntu-latest
 
     strategy:
@@ -120,3 +120,14 @@ jobs:
           github-token: ${{ github.token }}
 
       - run: grep -E '^digest=sha256:[0-9a-f]{64}$' candidate/candidate.txt
+
+  # The name required by the protection of main. Green only when all are.
+  tests:
+    if: always()
+    needs: [python, scripts, image, artifact]
+    runs-on: ubuntu-latest
+
+    steps:
+      - env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: test "$FAILED" = false
