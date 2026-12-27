@@ -45,6 +45,7 @@ Makes the project usable on any Home Assistant installation, reads current encry
 - `audit`: entity ids are derived from names with the library Home Assistant uses (`°`, `œ`, `ß`, non-Latin scripts...).
 - `diff`: credential values are masked, `--no-redact` disables it. `secrets.yaml` is excluded.
 - `scripts/watch_new_backup.sh`: watches the backups when `HSA_BACKUP_DIR` is set, instead of the versions that the pipeline creates.
+- Container images are published by hand, from a qualified candidate (`docs/image_release.md`). A merge or a tag no longer publishes anything.
 - `scripts/run_pipeline.sh`: `HSA_AUDIT_CONFIG`, `HSA_HASSIO_TAR` and MQTT are optional.
 - `init`: the generated retention policy uses the `quarantine/` directory that the command creates.
 

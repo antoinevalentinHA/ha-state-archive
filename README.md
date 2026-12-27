@@ -117,7 +117,7 @@ Decryption uses [`securetar`](https://github.com/home-assistant-libs/securetar),
 ghcr.io/antoinevalentinha/ha-state-archive
 ```
 
-Tags: `latest`, and one per release without `v` prefix (`0.9.0`, `0.9`). Pin a release for reproducible deployments.
+Tags: `latest`, and one per release without `v` prefix (`0.9.0`, `0.9`). Pin a release for reproducible deployments. Images are published by hand after qualification: see [image releases](docs/image_release.md).
 
 The image contains every command below, plus `ha-state-pipeline` and `ha-state-watch`. It is meant for a NAS, a server or a CI runner, not for Home Assistant itself.
 
